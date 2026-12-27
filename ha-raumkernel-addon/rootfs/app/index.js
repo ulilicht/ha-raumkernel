@@ -217,6 +217,12 @@ const broadcast = (data) => {
     });
 };
 
+const sendToClient = (ws, data) => {
+    if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify(data));
+    }
+};
+
 // Handle state changes from Raumkernel
 rkHelper.raumkernel.on('systemReady', (ready) => {
     broadcast({ type: 'systemReady', payload: ready });
@@ -229,33 +235,41 @@ rkHelper.raumkernel.on('combinedZoneStateChanged', () => {
 });
 
 rkHelper.on('roomStatesUpdated', (state) => {
-     broadcast({ type: 'fullStateUpdate', payload: state });
+     broadcast({ type: 'fullStateUpdate', payload: state, supportsCommandAck: true });
 });
 
 
 wss.on('connection', (ws) => {
     console.log('Client connected');
+    ws.on('error', (err) => console.warn('WebSocket client error:', err.message));
     
     // Send initial state
-    ws.send(JSON.stringify({ type: 'fullStateUpdate', payload: rkHelper.getState() }));
+    sendToClient(ws, {
+        type: 'fullStateUpdate',
+        payload: rkHelper.getState(),
+        supportsCommandAck: true
+    });
 
     ws.on('message', async (message) => {
+        let requestId;
         try {
             const data = JSON.parse(message);
             console.log('Received command:', data);
             
             const { command, payload } = data;
+            requestId = data.requestId;
             
             switch (command) {
                 case 'getState':
-                    ws.send(JSON.stringify({
+                    sendToClient(ws, {
                         type: 'fullStateUpdate',
-                        payload: rkHelper.getState()
-                    }));
+                        payload: rkHelper.getState(),
+                        supportsCommandAck: true
+                    });
                     break;
 
                 case 'getZones':
-                    ws.send(JSON.stringify({ type: 'zones', payload: rkHelper.getState().availableRooms }));
+                    sendToClient(ws, { type: 'zones', payload: rkHelper.getState().availableRooms });
                     break;
                     
                 case 'play':
@@ -318,13 +332,13 @@ wss.on('connection', (ws) => {
 
                 case 'browse': {
                     const items = await rkHelper.browse(payload.objectId);
-                    ws.send(JSON.stringify({ 
+                    sendToClient(ws, { 
                         type: 'browseResult', 
                         payload: { 
                             objectId: payload.objectId, 
                             items: items 
                         }     
-                    }));
+                    });
                     break;
                 }
 
@@ -405,10 +419,22 @@ wss.on('connection', (ws) => {
                 default:
                     console.warn('Unknown command:', command);
             }
-            
+
+            if (requestId !== undefined && requestId !== null) {
+                sendToClient(ws, { type: 'commandResult', requestId, ok: true });
+            }
         } catch (error) {
             console.error('Error processing message:', error);
-            ws.send(JSON.stringify({ type: 'error', error: error.message }));
+            if (requestId !== undefined && requestId !== null) {
+                sendToClient(ws, {
+                    type: 'commandResult',
+                    requestId,
+                    ok: false,
+                    error: error?.message || String(error)
+                });
+            } else {
+                sendToClient(ws, { type: 'error', error: error.message });
+            }
         }
     });
 });
