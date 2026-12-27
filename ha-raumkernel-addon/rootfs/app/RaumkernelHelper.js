@@ -8,7 +8,7 @@
  * 1. RENDERER UDN (rendererUdn)
  *    - Physical device hardware identifier
  *    - Example: uuid:11111111-1111-1111-1111-111111111111
- *    - Used to: Look up MediaRenderer objects, match against getRoomRendererUDNs()
+ *    - Used to: Look up physical MediaRenderer objects in deviceManager.mediaRenderers
  * 
  * 2. ROOM UDN (roomUdn)  
  *    - Logical room identifier
@@ -22,7 +22,7 @@
  * 
  * CRITICAL: These are NOT interchangeable!
  * - zoneManager.connectRoomToZone() expects a ROOM UDN
- * - renderer.getRoomRendererUDNs() returns RENDERER UDNs
+ * - zoneManager.zoneMap maps ROOM UDNs to their authoritative ZONE UDN ("" if unassigned)
  * - deviceManager.mediaRenderers is keyed by RENDERER UDN
  * - deviceManager.mediaRenderersVirtual is keyed by ZONE UDN
  */
@@ -131,10 +131,10 @@ const PLAY_MODES = {
 // ============================================================================
 
 class RaumkernelHelper extends EventEmitter {
-    constructor() {
+    constructor({ raumkernel = null, autoInit = true } = {}) {
         super();
         /** @type {RaumkernelLib.Raumkernel} */
-        this.raumkernel = new RaumkernelLib.Raumkernel();
+        this.raumkernel = raumkernel ?? new RaumkernelLib.Raumkernel();
 
         // Configure manual host if set
         if (process.env.RAUMFELD_HOST && process.env.RAUMFELD_HOST.trim() !== '') {
@@ -161,6 +161,15 @@ class RaumkernelHelper extends EventEmitter {
         /** @type {Map<string, { promise: Promise<void>, timestamp: number }>} Rooms currently waking from standby */
         this._wakingRooms = new Map();
 
+        /** @type {Map<string, Promise<*>>} In-flight standalone zone creations keyed by ROOM UDN */
+        this._creatingZones = new Map();
+
+        /** @type {Promise<boolean>|null} In-flight device/zone list refresh for stale endpoint recovery */
+        this._refreshInFlight = null;
+
+        /** @type {number} Timestamp of last host device/zone list refresh (cooldown guard) */
+        this._lastRefreshAt = 0;
+
         /** @type {{isReady: boolean, availableRooms: RoomState[], favourites: []}} */
         this._state = {
             isReady: false,
@@ -174,7 +183,9 @@ class RaumkernelHelper extends EventEmitter {
 
         this._setupLogging();
         this._setupEventHandlers();
-        this.raumkernel.init();
+        if (autoInit) {
+            this.raumkernel.init();
+        }
     }
 
     // ========================================================================
@@ -279,6 +290,10 @@ class RaumkernelHelper extends EventEmitter {
             this._broadcastRoomStates();
         });
 
+        this.raumkernel.on('deviceListChanged', (deviceList) => {
+            this._reconcileVirtualRendererLocations(deviceList);
+        });
+
         this.raumkernel.on('rendererStateChanged', () => {
             this._broadcastRoomStates();
         });
@@ -297,6 +312,8 @@ class RaumkernelHelper extends EventEmitter {
 
     _resetState() {
         this._stopPositionPolling();
+        this._refreshInFlight = null;
+        this._lastRefreshAt = 0;
         this._state = {
             isReady: false,
             availableRooms: [],
@@ -573,6 +590,7 @@ class RaumkernelHelper extends EventEmitter {
 
         for (const room of this._rooms.values()) {
             const nowPlaying = this._getNowPlayingForRoom(room);
+            const zoneUdn = this._getZoneUdnForRoom(room);
 
             rooms.push({
                 name: room.name,
@@ -580,10 +598,10 @@ class RaumkernelHelper extends EventEmitter {
                 roomUdn: room.roomUdn,
                 rendererUdn: room.rendererUdn,
                 isZone: false,
-                zoneUdn: room.zoneUdn,
-                currentZoneUdn: room.zoneUdn, // Alias for compatibility
-                zoneName: room.zoneName,
-                zoneMembers: room.zoneMembers,
+                zoneUdn,
+                currentZoneUdn: zoneUdn, // Alias for compatibility
+                zoneName: zoneUdn ? room.zoneName : null,
+                zoneMembers: zoneUdn ? room.zoneMembers : [room.roomUdn],
                 sourceSwitchingSupported: room.sourceSwitchingSupported || false,
                 lineInSupported: room.lineInSupported || false,
                 isPlaying: nowPlaying.isPlaying,
@@ -646,19 +664,7 @@ class RaumkernelHelper extends EventEmitter {
             if (this._isBroadcastRenderer(renderer)) continue;
 
             renderer.getPositionInfo().then((posInfo) => {
-                if (posInfo && posInfo.RelTime) {
-                    renderer.rendererState.RelativeTimePosition = posInfo.RelTime;
-                    if (posInfo.TrackDuration && posInfo.TrackDuration !== '00:00:00') {
-                        renderer.rendererState.CurrentTrackDuration = posInfo.TrackDuration;
-                    }
-                    // GetPositionInfo also returns the current track's metadata; keep it
-                    // in sync so title/artist/album/cover update when the track changes
-                    // (not just the progress bar).
-                    if (posInfo.TrackMetaData && posInfo.TrackMetaData !== 'NOT_IMPLEMENTED') {
-                        renderer.rendererState.CurrentTrackMetaData = posInfo.TrackMetaData;
-                    }
-                    this._broadcastRoomStates();
-                }
+                this._applyPositionInfo(renderer, posInfo);
             }).catch(() => {
                 // Ignore errors (e.g. renderer stopped mid-call)
             });
@@ -672,20 +678,25 @@ class RaumkernelHelper extends EventEmitter {
             // Skip broadcast renderers
             if (this._isBroadcastRenderer(mediaRenderer)) return;
             const posInfo = await mediaRenderer.getPositionInfo();
-            if (posInfo && posInfo.RelTime) {
-                mediaRenderer.rendererState.RelativeTimePosition = posInfo.RelTime;
-                if (posInfo.TrackDuration && posInfo.TrackDuration !== '00:00:00') {
-                    mediaRenderer.rendererState.CurrentTrackDuration = posInfo.TrackDuration;
-                }
-                // Keep track metadata (title/artist/album/cover) in sync with the poll.
-                if (posInfo.TrackMetaData && posInfo.TrackMetaData !== 'NOT_IMPLEMENTED') {
-                    mediaRenderer.rendererState.CurrentTrackMetaData = posInfo.TrackMetaData;
-                }
-                this._broadcastRoomStates();
-            }
+            this._applyPositionInfo(mediaRenderer, posInfo);
         } catch {
             // Ignore errors (e.g. renderer stopped mid-call)
         }
+    }
+
+    _applyPositionInfo(renderer, posInfo) {
+        if (!posInfo || !posInfo.RelTime) return;
+        renderer.rendererState.RelativeTimePosition = posInfo.RelTime;
+        if (posInfo.TrackDuration && posInfo.TrackDuration !== '00:00:00') {
+            renderer.rendererState.CurrentTrackDuration = posInfo.TrackDuration;
+        }
+        // GetPositionInfo also returns the current track's metadata; keep it
+        // in sync so title/artist/album/cover update when the track changes
+        // (not just the progress bar).
+        if (posInfo.TrackMetaData && posInfo.TrackMetaData !== 'NOT_IMPLEMENTED') {
+            renderer.rendererState.CurrentTrackMetaData = posInfo.TrackMetaData;
+        }
+        this._broadcastRoomStates();
     }
 
     /**
@@ -765,57 +776,143 @@ class RaumkernelHelper extends EventEmitter {
     // ========================================================================
 
     /**
+     * Searches the atomic xml2js zoneConfig snapshot for a room's zone UDN.
+     * Used as a mid-rebuild fallback when ZoneManager.zoneMap has cleared and is
+     * halfway through re-populating zones/unassignedRooms.
+     * @param {Object} zoneConfig
+     * @param {string} roomUdn
+     * @returns {string|null}
+     */
+    _findZoneUdnInZoneConfig(zoneConfig, roomUdn) {
+        const zonesRoot = zoneConfig?.zones;
+        if (!zonesRoot || !roomUdn) return null;
+
+        const asArray = (val) => (Array.isArray(val) ? val : val ? [val] : []);
+        for (const root of asArray(zonesRoot)) {
+            for (const zone of asArray(root?.zone)) {
+                const zoneUdn = zone?.$?.udn;
+                if (!zoneUdn) continue;
+                for (const member of asArray(zone.room)) {
+                    if (member?.$?.udn === roomUdn) {
+                        return zoneUdn;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the authoritative zone UDN for a room.
+     * When zoneManager.zoneMap is populated, it is authoritative (never falling back
+     * to a stale cached room.zoneUdn), while guarding against ZoneManager's mid-rebuild
+     * window via zoneConfiguration.zoneConfig.
+     * @param {RoomState|RoomInfo} room
+     * @returns {string|null}
+     */
+    _getZoneUdnForRoom(room) {
+        if (!room) return null;
+
+        const zoneManager = this._getZoneManager();
+        if (zoneManager?.zoneMap?.size > 0) {
+            const mapped = room.roomUdn && zoneManager.getZoneUDNFromRoomUDN(room.roomUdn);
+            if (mapped) return mapped;
+
+            if (zoneManager.zoneMap.get('')?.rooms?.has(room.roomUdn)) {
+                return null;
+            }
+
+            const zoneConfig = zoneManager.zoneConfiguration?.zoneConfig;
+            if (zoneConfig) {
+                return this._findZoneUdnInZoneConfig(zoneConfig, room.roomUdn);
+            }
+
+            return null;
+        }
+
+        return room.zoneUdn || null;
+    }
+
+    /**
+     * Gets the virtual zone renderer for a room, or null if the room is not in a zone.
+     * Never scans getRoomRendererUDNs(), which retains stale rooms after leaving a zone.
+     * @param {RoomState|RoomInfo} room
+     * @returns {*} MediaRendererVirtual or null
+     */
+    _getZoneRendererForRoom(room) {
+        const zoneUdn = this._getZoneUdnForRoom(room);
+        if (!zoneUdn) return null;
+        return this._getDeviceManager()?.mediaRenderersVirtual?.get(zoneUdn) || null;
+    }
+
+    /**
+     * Gets the physical renderer for a room.
+     * @param {RoomState|RoomInfo} room
+     * @returns {*} MediaRenderer or null
+     */
+    _getPhysicalRendererForRoom(room) {
+        if (!room?.rendererUdn) return null;
+        return this._getDeviceManager()?.mediaRenderers?.get(room.rendererUdn) || null;
+    }
+
+    /**
      * Gets the best renderer for controlling a room.
-     * Priority: Zone renderer > Virtual renderer by match > Physical renderer
-     * @param {RoomState} room 
-     * @returns {*} MediaRenderer or MediaRendererVirtual
+     * Priority: Authoritative zone renderer > Physical renderer
+     * @param {RoomState|RoomInfo} room
+     * @returns {*} MediaRendererVirtual, MediaRenderer, or null
      */
     _getRendererForRoom(room) {
+        return this._getZoneRendererForRoom(room) || this._getPhysicalRendererForRoom(room);
+    }
+
+    /**
+     * Gets or creates a virtual zone renderer for a room.
+     * Used when starting playback on an unassigned room or switching from Spotify Connect.
+     * Deduplicates concurrent non-forced zone creations per room UDN.
+     * @param {RoomState|RoomInfo} room
+     * @param {{ stabilizeMs?: number, forceNewZone?: boolean, maxAttempts?: number }} [options]
+     * @returns {Promise<*>}
+     */
+    async _ensureVirtualRenderer(room, { stabilizeMs = 0, forceNewZone = false, maxAttempts = 30 } = {}) {
         if (!room) return null;
 
         const deviceManager = this._getDeviceManager();
         const zoneManager = this._getZoneManager();
-        if (!deviceManager) return null;
+        if (!deviceManager || !zoneManager) return null;
 
-        // Strategy 1: Try live zone lookup
-        let zoneUdn = zoneManager?.getZoneUDNFromRoomUDN(room.roomUdn) ?? null;
+        if (!forceNewZone) {
+            const existing = this._getZoneRendererForRoom(room);
+            if (existing) return existing;
 
-        // Strategy 2: Fall back to cached zone
-        if (!zoneUdn && room.zoneUdn) {
-            zoneUdn = room.zoneUdn;
-        }
-
-        // Strategy 3: Try direct zone renderer lookup
-        if (zoneUdn) {
-            const zoneRenderer = deviceManager.mediaRenderersVirtual.get(zoneUdn);
-            if (zoneRenderer) return zoneRenderer;
-        }
-
-        // Strategy 4: Search virtual renderers by renderer UDN
-        for (const [, renderer] of deviceManager.mediaRenderersVirtual) {
-            const memberUdns = renderer.getRoomRendererUDNs?.() ?? [];
-            if (room.rendererUdn && memberUdns.includes(room.rendererUdn)) {
-                return renderer;
+            if (room.roomUdn && this._creatingZones.has(room.roomUdn)) {
+                return this._creatingZones.get(room.roomUdn);
             }
+
+            const creationPromise = this._createVirtualRendererForRoom(
+                room,
+                deviceManager,
+                zoneManager,
+                { stabilizeMs, maxAttempts }
+            ).finally(() => {
+                if (this._creatingZones.get(room.roomUdn) === creationPromise) {
+                    this._creatingZones.delete(room.roomUdn);
+                }
+            });
+            if (room.roomUdn) {
+                this._creatingZones.set(room.roomUdn, creationPromise);
+            }
+            return creationPromise;
         }
 
-        // Strategy 5: Fall back to physical renderer (limited functionality)
-        return deviceManager.mediaRenderers.get(room.rendererUdn);
+        return this._createVirtualRendererForRoom(
+            room,
+            deviceManager,
+            zoneManager,
+            { stabilizeMs, maxAttempts }
+        );
     }
 
-    /**
-     * Gets or creates a virtual renderer for a room.
-     * Used when switching from Spotify to standard UPnP playback.
-     * @param {RoomState} room 
-     * @returns {Promise<*>}
-     */
-    async _ensureVirtualRenderer(room) {
-        if (!room) return undefined;
-
-        const deviceManager = this._getDeviceManager();
-        const zoneManager = this._getZoneManager();
-        if (!deviceManager || !zoneManager) return undefined;
-
+    async _createVirtualRendererForRoom(room, deviceManager, zoneManager, { stabilizeMs = 0, maxAttempts = 30 } = {}) {
         // If any physical renderer in the room is in Spotify mode, release Spotify session first
         let stoppedAny = false;
         for (const [, renderer] of deviceManager.mediaRenderers) {
@@ -825,7 +922,7 @@ class RaumkernelHelper extends EventEmitter {
 
             if (isRoomMember) {
                 const currentUri = renderer.rendererState?.AVTransportURI;
-                if (currentUri && (currentUri.includes('spotify') || currentUri === 'spotify://playback')) {
+                if (currentUri && (currentUri.toLowerCase().includes('spotify') || currentUri === 'spotify://playback')) {
                     console.log(`${LOG_PREFIX.RENDERER} Physical renderer for ${room.name} is in Spotify mode. Stopping Spotify session to allow UPnP zone creation.`);
                     try {
                         if (renderer.stop) {
@@ -846,28 +943,23 @@ class RaumkernelHelper extends EventEmitter {
             await this._delay(100);
         }
 
-        // Force the room into UPnP mode by connecting to a zone
+        // Force the room into UPnP mode by connecting to a standalone zone
         try {
             await zoneManager.connectRoomToZone(room.roomUdn, '', false);
         } catch (err) {
             console.warn(`${LOG_PREFIX.RENDERER} Zone connect failed for ${room.name}: ${err.message}`);
+            return null;
         }
 
-        // Poll for zone creation (extended to 15s to handle slow Raumfeld host responses)
-        const maxAttempts = 30;
+        // Poll ONLY authoritative zoneMap + mediaRenderersVirtual (never scan getRoomRendererUDNs)
         for (let i = 0; i < maxAttempts; i++) {
-            // Check direct zone map
             const zoneUdn = zoneManager.getZoneUDNFromRoomUDN(room.roomUdn);
             if (zoneUdn && deviceManager.mediaRenderersVirtual.has(zoneUdn)) {
-                return deviceManager.mediaRenderersVirtual.get(zoneUdn);
-            }
-
-            // Search by room/renderer UDN in member lists
-            for (const [, renderer] of deviceManager.mediaRenderersVirtual) {
-                const memberUdns = renderer.getRoomRendererUDNs?.() ?? [];
-                if (memberUdns.includes(room.rendererUdn) || memberUdns.includes(room.roomUdn)) {
-                    return renderer;
+                const virtualRenderer = deviceManager.mediaRenderersVirtual.get(zoneUdn);
+                if (stabilizeMs > 0) {
+                    await this._delay(stabilizeMs);
                 }
+                return deviceManager.mediaRenderersVirtual.get(zoneUdn) || virtualRenderer;
             }
 
             if (i < maxAttempts - 1) {
@@ -875,17 +967,57 @@ class RaumkernelHelper extends EventEmitter {
             }
         }
 
-        // Search by renderer UDN as fallback
-        for (const [, renderer] of deviceManager.mediaRenderersVirtual) {
-            const memberUdns = renderer.getRoomRendererUDNs?.() ?? [];
-            if (memberUdns.includes(room.rendererUdn) || memberUdns.includes(room.roomUdn)) {
-                return renderer;
-            }
+        console.warn(`${LOG_PREFIX.RENDERER} Could not create virtual renderer for ${room.name}`);
+        return null;
+    }
+
+    /**
+     * Checks whether a physical renderer has an active direct non-zone session
+     * (e.g., Spotify Connect, Google Cast, Bluetooth, AirPlay) or is directly playing/paused.
+     * @param {*} physicalRenderer
+     * @returns {boolean}
+     */
+    _isDirectPhysicalSession(physicalRenderer) {
+        if (!physicalRenderer) return false;
+
+        const state = physicalRenderer.rendererState;
+        const uri = (state?.AVTransportURI || '').toLowerCase();
+        if (
+            uri.startsWith('spotify:') ||
+            uri.startsWith('google-cast:') ||
+            uri.startsWith('bluetooth:') ||
+            uri.startsWith('airplay:') ||
+            uri.includes('spotifyconnect')
+        ) {
+            return true;
         }
 
-        // Last resort: physical renderer
-        console.warn(`${LOG_PREFIX.RENDERER} Could not create virtual renderer for ${room.name}`);
-        return deviceManager.mediaRenderers.get(room.rendererUdn);
+        const transportState = state?.TransportState;
+        return transportState === 'PLAYING' || transportState === 'PAUSED_PLAYBACK';
+    }
+
+    /**
+     * Resolves a virtual zone renderer ready for playback on a room, waking it from
+     * manual standby (never ECO standby) and creating a standalone zone if unassigned.
+     * @param {RoomState|RoomInfo} room
+     * @returns {Promise<*>}
+     */
+    async _getPlaybackRenderer(room) {
+        if (!room) return null;
+
+        let renderer = this._getZoneRendererForRoom(room);
+        if (!renderer) {
+            await this._wakeRoom(room, { skipEcoStandby: true });
+            renderer = await this._ensureVirtualRenderer(room, { stabilizeMs: 500 });
+            if (!renderer) return null;
+            if (!this._isRendererAwake(this._getPhysicalRendererForRoom(room))) {
+                await this._wakeRoom(room, { skipEcoStandby: true });
+            }
+            return renderer;
+        }
+
+        await this._wakeRoom(room, { skipEcoStandby: true });
+        return this._getZoneRendererForRoom(room) || await this._ensureVirtualRenderer(room, { stabilizeMs: 500 });
     }
 
     // ========================================================================
@@ -900,18 +1032,7 @@ class RaumkernelHelper extends EventEmitter {
     _getNowPlayingForRoom(room) {
         if (!this._state.isReady) return this._createEmptyNowPlaying();
 
-        const deviceManager = this._getDeviceManager();
-        if (!deviceManager) return this._createEmptyNowPlaying();
-
-        // Try zone renderer first, then physical renderer
-        let renderer = room.zoneUdn
-            ? deviceManager.mediaRenderersVirtual.get(room.zoneUdn)
-            : null;
-
-        if (!renderer) {
-            renderer = deviceManager.mediaRenderers.get(room.rendererUdn);
-        }
-
+        const renderer = this._getRendererForRoom(room);
         return renderer
             ? this._extractNowPlaying(renderer, room)
             : this._createEmptyNowPlaying();
@@ -946,17 +1067,16 @@ class RaumkernelHelper extends EventEmitter {
      * @returns {NowPlayingState}
      */
     _extractNowPlaying(renderer, room = null) {
-        const state = renderer.rendererState;
+        const state = renderer.rendererState || {};
         const metadata = this._parseMetadata(
             state.CurrentTrackMetaData || state.AVTransportURIMetaData
         );
+        const physicalRenderer = room ? this._getPhysicalRendererForRoom(room) : null;
 
         // PowerState must come from the PHYSICAL renderer, falling back to zone room state
         // Zone renderers don't have accurate top-level PowerState for individual devices
         let powerState = 'ACTIVE';
         if (room) {
-            const deviceManager = this._getDeviceManager();
-            const physicalRenderer = deviceManager?.mediaRenderers.get(room.rendererUdn);
             const zoneRoomState = state.rooms?.[room.roomUdn];
             powerState = physicalRenderer?.rendererState?.PowerState || zoneRoomState?.PowerState || 'ACTIVE';
         } else {
@@ -1019,12 +1139,7 @@ class RaumkernelHelper extends EventEmitter {
         // The "Line-in" source is set on the PHYSICAL renderer (via loadLineIn),
         // but nowPlaying may be derived from the ZONE renderer, which doesn't
         // reflect it. Check both URIs when detecting the current source.
-        let physicalUri = '';
-        if (room) {
-            const deviceManager = this._getDeviceManager();
-            const physicalRenderer = deviceManager?.mediaRenderers.get(room.rendererUdn);
-            physicalUri = physicalRenderer?.rendererState?.AVTransportURI || '';
-        }
+        const physicalUri = physicalRenderer?.rendererState?.AVTransportURI || '';
 
         const currentSource = this._getCurrentSourceForRoom(
             room,
@@ -1255,19 +1370,27 @@ class RaumkernelHelper extends EventEmitter {
 
         // Perform the seek
         console.log(`${LOG_PREFIX.COMMAND} Seeking ${room.name} to ${targetValue} (raw: ${value})`);
-        await renderer.seek('ABS_TIME', targetValue);
+        const activeRenderer = await this._withVirtualRendererRecovery(
+            room,
+            () => this._getRendererForRoom(room),
+            async (r) => {
+                await r.seek('ABS_TIME', targetValue);
+                return r;
+            },
+            { label: 'seek' }
+        );
 
         // Wait briefly for the seek to take effect
         await this._delay(300);
 
         // Poll the new position and update state for all rooms in the zone
         try {
-            const positionInfo = await renderer.getPositionInfo();
+            const positionInfo = await activeRenderer.getPositionInfo();
             if (positionInfo) {
                 // Update position for all rooms in this zone
-                const zoneUdn = room.zoneUdn;
+                const zoneUdn = this._getZoneUdnForRoom(room);
                 for (const r of this._rooms.values()) {
-                    if (r.zoneUdn === zoneUdn || r.roomUdn === room.roomUdn) {
+                    if ((zoneUdn && this._getZoneUdnForRoom(r) === zoneUdn) || r.roomUdn === room.roomUdn) {
                         // Force position update in next broadcast
                         // Store as seconds for consistency with positionSeconds
                         r._lastSeekPosition = typeof value === 'number' ? value : 0;
@@ -1287,17 +1410,49 @@ class RaumkernelHelper extends EventEmitter {
 
     async play(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
-        const renderer = this._getRendererForRoom(room);
-        if (renderer) {
-            // Wake the device from standby if needed
-            await this._wakeRenderer(renderer, room);
-            return renderer.play();
+        if (!room) {
+            throw new Error(`Room not found: ${roomIdentifier}`);
         }
+
+        if (!this._getZoneRendererForRoom(room)) {
+            const physical = this._getPhysicalRendererForRoom(room);
+            if (this._isDirectPhysicalSession(physical)) {
+                await this._wakeRoom(room, { skipEcoStandby: true });
+                if (typeof physical.play !== 'function') {
+                    throw new Error(`No playback renderer available for ${room.name}`);
+                }
+                return physical.play();
+            }
+        }
+
+        return this._withVirtualRendererRecovery(
+            room,
+            ({ isRetry } = {}) => isRetry
+                ? (this._getZoneRendererForRoom(room) || this._ensureVirtualRenderer(room, { stabilizeMs: 500 }))
+                : this._getPlaybackRenderer(room),
+            async (renderer) => {
+                if (!renderer?.play) {
+                    throw new Error(`No playback renderer available for ${room.name}`);
+                }
+                return renderer.play();
+            },
+            { label: 'play' }
+        );
     }
 
     async pause(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
         const renderer = this._getRendererForRoom(room);
+        if (!renderer) return;
+        return this._withVirtualRendererRecovery(
+            room,
+            () => this._getRendererForRoom(room),
+            (r) => this._pauseRenderer(r, room?.name),
+            { label: 'pause' }
+        );
+    }
+
+    async _pauseRenderer(renderer, roomName = 'unknown') {
         if (!renderer) return;
 
         const actions = renderer.rendererState?.CurrentTransportActions ?? '';
@@ -1309,10 +1464,13 @@ class RaumkernelHelper extends EventEmitter {
             try {
                 return await renderer.stop();
             } catch (err) {
+                if (this._isStaleEndpointError(err)) {
+                    throw err;
+                }
                 if (err?.errorCode === '701' || err?.message?.includes('701')) {
                     return;
                 }
-                console.warn(`${LOG_PREFIX.COMMAND} Stop fallback for pause failed on ${room?.name}: ${err.message}`);
+                console.warn(`${LOG_PREFIX.COMMAND} Stop fallback for pause failed on ${roomName}: ${err.message}`);
                 return;
             }
         }
@@ -1320,20 +1478,55 @@ class RaumkernelHelper extends EventEmitter {
         try {
             return await renderer.pause();
         } catch (err) {
+            if (this._isStaleEndpointError(err)) {
+                throw err;
+            }
             // 701 = Transition not available (e.g. live stream that only supports Stop, or already paused/stopped)
             if (err?.errorCode === '701' || err?.message?.includes('701')) {
                 const transportState = renderer.rendererState?.TransportState;
                 if (transportState === 'PLAYING' || transportState === 'TRANSITIONING') {
                     try {
                         return await renderer.stop();
-                    } catch { /* ignore */ }
+                    } catch (stopErr) {
+                        if (this._isStaleEndpointError(stopErr)) {
+                            throw stopErr;
+                        }
+                    }
                 }
                 return;
             }
             try {
                 return await renderer.stop();
-            } catch {
-                console.warn(`${LOG_PREFIX.COMMAND} Pause/stop failed for ${room?.name}`);
+            } catch (stopErr) {
+                if (this._isStaleEndpointError(stopErr)) {
+                    throw stopErr;
+                }
+                console.warn(`${LOG_PREFIX.COMMAND} Pause/stop failed for ${roomName}`);
+            }
+        }
+    }
+
+    async _stopRenderer(renderer, roomName = 'unknown') {
+        if (!renderer) return;
+
+        try {
+            return await renderer.stop();
+        } catch (err) {
+            if (this._isStaleEndpointError(err)) {
+                throw err;
+            }
+            // 701 = Transition not available (already stopped)
+            if (err?.errorCode === '701' || err?.message?.includes('701')) {
+                return;
+            }
+            // Try pause as fallback
+            try {
+                return await renderer.pause();
+            } catch (pauseErr) {
+                if (this._isStaleEndpointError(pauseErr)) {
+                    throw pauseErr;
+                }
+                console.warn(`${LOG_PREFIX.COMMAND} Stop/pause failed for ${roomName}`);
             }
         }
     }
@@ -1343,20 +1536,12 @@ class RaumkernelHelper extends EventEmitter {
         const renderer = this._getRendererForRoom(room);
         if (!renderer) return;
 
-        try {
-            return await renderer.stop();
-        } catch (err) {
-            // 701 = Transition not available (already stopped)
-            if (err?.errorCode === '701' || err?.message?.includes('701')) {
-                return;
-            }
-            // Try pause as fallback
-            try {
-                return await renderer.pause();
-            } catch {
-                console.warn(`${LOG_PREFIX.COMMAND} Stop/pause failed for ${room?.name}`);
-            }
-        }
+        return this._withVirtualRendererRecovery(
+            room,
+            () => this._getRendererForRoom(room),
+            (r) => this._stopRenderer(r, room?.name),
+            { label: 'stop' }
+        );
     }
 
     /**
@@ -1369,6 +1554,8 @@ class RaumkernelHelper extends EventEmitter {
         const renderer = this._getRendererForRoom(room);
         if (!renderer) return;
 
+        // Compute target play mode upfront so a freshly recreated virtual renderer
+        // with still-empty rendererState does not lose the unchanged flag.
         const { shuffle, repeat } = {
             ...this._parsePlayMode(renderer.rendererState?.CurrentPlayMode),
             ...changes
@@ -1379,7 +1566,12 @@ class RaumkernelHelper extends EventEmitter {
         else mode = shuffle ? 'SHUFFLE' : 'NORMAL';
 
         console.log(`${LOG_PREFIX.COMMAND} SetPlayMode ${room?.name}: ${mode}`);
-        return renderer.setPlayMode(mode);
+        return this._withVirtualRendererRecovery(
+            room,
+            () => this._getRendererForRoom(room),
+            (r) => r.setPlayMode(mode),
+            { label: 'setPlayMode' }
+        );
     }
 
     async setShuffle(roomIdentifier, shuffle) {
@@ -1393,7 +1585,13 @@ class RaumkernelHelper extends EventEmitter {
     async next(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
         const renderer = this._getRendererForRoom(room);
-        if (renderer) return renderer.next();
+        if (!renderer) return;
+        return this._withVirtualRendererRecovery(
+            room,
+            () => this._getRendererForRoom(room),
+            (r) => r.next(),
+            { label: 'next' }
+        );
     }
 
     async playSystemSound(roomIdentifier, soundId) {
@@ -1401,12 +1599,11 @@ class RaumkernelHelper extends EventEmitter {
         if (!room) return;
 
         // System sounds must be played on the physical renderer, not the virtual zone renderer
-        const deviceManager = this._getDeviceManager();
-        const renderer = deviceManager?.mediaRenderers.get(room.rendererUdn);
+        const renderer = this._getPhysicalRendererForRoom(room);
 
         if (renderer) {
             // Wake the device from standby if needed
-            await this._wakeRenderer(renderer);
+            await this._wakeRoom(room, { skipEcoStandby: true });
             return renderer.playSystemSound(soundId);
         } else {
             console.warn(`${LOG_PREFIX.COMMAND} System sound failed: No physical renderer found for room ${room.name} (${room.roomUdn})`);
@@ -1416,65 +1613,105 @@ class RaumkernelHelper extends EventEmitter {
     async prev(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
         const renderer = this._getRendererForRoom(room);
-        if (renderer) {
-            try {
-                // Call prev twice for proper track rewind behavior
-                await renderer.prev();
-                await renderer.prev();
-            } catch (err) {
-                // 701 = Transition not available
-                if (err?.errorCode === '701' || err?.message?.includes('701')) {
-                    console.warn(`${LOG_PREFIX.COMMAND} Prev (701) ignored for ${room?.name}`);
-                    return;
-                }
-                throw err;
+        if (!renderer) return;
+
+        let firstSucceeded = false;
+        try {
+            await this._withVirtualRendererRecovery(
+                room,
+                () => this._getRendererForRoom(room),
+                async (r) => {
+                    // Call prev twice for proper track rewind behavior; if the first
+                    // call already succeeded before a stale endpoint error, send only one more.
+                    if (!firstSucceeded) {
+                        await r.prev();
+                        firstSucceeded = true;
+                    }
+                    await r.prev();
+                },
+                { label: 'prev' }
+            );
+        } catch (err) {
+            // 701 = Transition not available
+            if (err?.errorCode === '701' || err?.message?.includes('701')) {
+                console.warn(`${LOG_PREFIX.COMMAND} Prev (701) ignored for ${room?.name}`);
+                return;
             }
+            throw err;
         }
     }
 
     async setVolume(roomIdentifier, volume) {
         const room = this.findRoom(roomIdentifier);
-        const renderer = this._getRendererForRoom(room);
-        if (!renderer) return;
+        if (!room) return;
 
-        if (room?.roomUdn && room.zoneUdn && typeof renderer.setRoomVolume === 'function') {
-            return renderer.setRoomVolume(room.roomUdn, volume);
+        const zoneRenderer = this._getZoneRendererForRoom(room);
+        if (zoneRenderer && room.roomUdn) {
+            return this._withVirtualRendererRecovery(
+                room,
+                () => this._getZoneRendererForRoom(room),
+                (r) => r
+                    ? r.setRoomVolume(room.roomUdn, volume)
+                    : this._getPhysicalRendererForRoom(room)?.setVolume(volume),
+                { label: 'setVolume', allowNullRetry: true }
+            );
         }
-        return renderer.setVolume(volume);
+
+        const physical = this._getPhysicalRendererForRoom(room);
+        return physical?.setVolume(volume);
     }
 
     async setMute(roomIdentifier, mute) {
         const room = this.findRoom(roomIdentifier);
-        const renderer = this._getRendererForRoom(room);
-        if (!renderer) return;
+        if (!room) return;
 
-        if (room?.roomUdn && room.zoneUdn && typeof renderer.setRoomMute === 'function') {
-            return renderer.setRoomMute(room.roomUdn, mute);
+        const zoneRenderer = this._getZoneRendererForRoom(room);
+        if (zoneRenderer && room.roomUdn) {
+            return this._withVirtualRendererRecovery(
+                room,
+                () => this._getZoneRendererForRoom(room),
+                (r) => r
+                    ? r.setRoomMute(room.roomUdn, mute)
+                    : this._getPhysicalRendererForRoom(room)?.setMute(mute),
+                { label: 'setMute', allowNullRetry: true }
+            );
         }
-        return renderer.setMute(mute);
+
+        const physical = this._getPhysicalRendererForRoom(room);
+        return physical?.setMute(mute);
     }
 
     async _stopZoneIfLastActiveRoom(room) {
         if (!room) return;
 
-        const otherActiveRoomsInZone = room.zoneUdn
-            ? this._state.availableRooms.filter(
-                (r) =>
-                    r.zoneUdn === room.zoneUdn &&
-                    r.roomUdn !== room.roomUdn &&
-                    !r.nowPlaying?.powerState?.includes('STANDBY')
-            )
-            : [];
+        const zoneUdn = this._getZoneUdnForRoom(room);
+        let targetRenderer = null;
 
-        if (otherActiveRoomsInZone.length === 0) {
-            const zoneRenderer = this._getRendererForRoom(room);
-            const transportState = zoneRenderer?.rendererState?.TransportState;
-            if (transportState === 'PLAYING' || transportState === 'TRANSITIONING') {
-                try {
-                    await this.pause(room.roomUdn);
-                } catch (err) {
-                    console.warn(`${LOG_PREFIX.COMMAND} Failed to pause/stop ${room.name} before standby: ${err.message}`);
-                }
+        if (zoneUdn) {
+            const otherActiveRoomsInZone = this._state.availableRooms.filter(
+                (r) =>
+                    r.roomUdn !== room.roomUdn &&
+                    this._getZoneUdnForRoom(r) === zoneUdn &&
+                    !r.nowPlaying?.powerState?.includes('STANDBY')
+            );
+            if (otherActiveRoomsInZone.length === 0) {
+                targetRenderer = this._getZoneRendererForRoom(room);
+            }
+        } else {
+            targetRenderer = this._getPhysicalRendererForRoom(room);
+        }
+
+        const transportState = targetRenderer?.rendererState?.TransportState;
+        if (transportState === 'PLAYING' || transportState === 'TRANSITIONING') {
+            try {
+                await this._withVirtualRendererRecovery(
+                    room,
+                    () => this._getZoneRendererForRoom(room) || this._getPhysicalRendererForRoom(room),
+                    (r) => this._pauseRenderer(r, room.name),
+                    { label: 'stopZoneBeforeStandby' }
+                );
+            } catch (err) {
+                console.warn(`${LOG_PREFIX.COMMAND} Failed to pause/stop ${room.name} before standby: ${err.message}`);
             }
         }
     }
@@ -1502,11 +1739,11 @@ class RaumkernelHelper extends EventEmitter {
             await this._stopZoneIfLastActiveRoom(room);
 
             // We must target the physical renderer for standby
-            const deviceManager = this._getDeviceManager();
-            const renderer = deviceManager.mediaRenderers.get(room.rendererUdn);
+            const renderer = this._getPhysicalRendererForRoom(room);
 
             if (!renderer) {
-                console.warn(`${LOG_PREFIX.COMMAND} Renderer not found for ${room.name}. Available renderers: ${Array.from(deviceManager.mediaRenderers.keys()).join(', ')}`);
+                const available = Array.from(this._getDeviceManager()?.mediaRenderers?.keys() ?? []).join(', ');
+                console.warn(`${LOG_PREFIX.COMMAND} Renderer not found for ${room.name}. Available renderers: ${available}`);
                 return;
             }
             if (typeof renderer[methodName] !== 'function') {
@@ -1514,7 +1751,7 @@ class RaumkernelHelper extends EventEmitter {
                 return;
             }
 
-            await renderer[methodName]();
+            await this._retryOnSocketHangUp(() => renderer[methodName]());
             console.log(`${LOG_PREFIX.COMMAND} Successfully entered ${label} for ${room.name}`);
 
             await this._delay(500);
@@ -1543,9 +1780,11 @@ class RaumkernelHelper extends EventEmitter {
     }
 
     async _waitForRendererAwake(renderer, timeoutMs = 3000) {
+        const stepMs = 200;
+        const maxIterations = Math.ceil(timeoutMs / stepMs) + 1;
         const deadline = Date.now() + timeoutMs;
-        while (!this._isRendererAwake(renderer) && Date.now() < deadline) {
-            await this._delay(200);
+        for (let i = 0; i < maxIterations && !this._isRendererAwake(renderer) && Date.now() < deadline; i++) {
+            await this._delay(stepMs);
         }
         return this._isRendererAwake(renderer);
     }
@@ -1599,11 +1838,9 @@ class RaumkernelHelper extends EventEmitter {
             return;
         }
 
-        const deviceManager = this._getDeviceManager();
-        const physicalRenderer = deviceManager?.mediaRenderers.get(room.rendererUdn);
-        const zoneRenderer = this._getRendererForRoom(room);
-        const isVirtualRenderer = Boolean(zoneRenderer && typeof zoneRenderer.getRoomRendererUDNs === 'function');
-        const zoneRoomState = isVirtualRenderer ? zoneRenderer.rendererState?.rooms?.[room.roomUdn] : null;
+        const physicalRenderer = this._getPhysicalRendererForRoom(room);
+        const zoneRenderer = this._getZoneRendererForRoom(room);
+        const zoneRoomState = zoneRenderer?.rendererState?.rooms?.[room.roomUdn] ?? null;
         const powerState = physicalRenderer?.rendererState?.PowerState || zoneRoomState?.PowerState || 'ACTIVE';
 
         // If already active or idle, nothing to do
@@ -1629,22 +1866,33 @@ class RaumkernelHelper extends EventEmitter {
 
         const wakePromise = (async () => {
             try {
-                if (isVirtualRenderer && typeof zoneRenderer.leaveStandby === 'function') {
+                if (zoneRenderer && typeof zoneRenderer.leaveStandby === 'function') {
                     console.log(`${LOG_PREFIX.COMMAND} Waking ${room.name} via Virtual Renderer`);
+                    let staleVirtual = false;
                     try {
                         await zoneRenderer.leaveStandby(room.roomUdn, false);
                     } catch (err) {
                         console.warn(`${LOG_PREFIX.COMMAND} Virtual Renderer leaveStandby failed for ${room.name}: ${err.message}`);
+                        if (this._isStaleEndpointError(err)) {
+                            staleVirtual = true;
+                            await this._refreshDevicesAndZones({
+                                room,
+                                initialRenderer: zoneRenderer,
+                                initialUdn: zoneRenderer.udn?.() ?? null
+                            });
+                        }
                     }
 
-                    // Wait up to 1s to see if the virtual renderer wake succeeded
-                    await this._waitForRendererAwake(physicalRenderer, 1000);
+                    // Skip waiting on a dead virtual renderer so the physical fallback runs immediately.
+                    if (!staleVirtual) {
+                        await this._waitForRendererAwake(physicalRenderer, 1000);
+                    }
                 }
 
                 if (!this._isRendererAwake(physicalRenderer) && physicalRenderer && typeof physicalRenderer.leaveStandby === 'function') {
                     console.log(`${LOG_PREFIX.COMMAND} Waking ${room.name} via Physical Renderer`);
                     try {
-                        await physicalRenderer.leaveStandby(false);
+                        await this._retryOnSocketHangUp(() => physicalRenderer.leaveStandby(false));
                     } catch (err) {
                         console.warn(`${LOG_PREFIX.COMMAND} Physical Renderer leaveStandby failed for ${room.name}: ${err.message}`);
                     }
@@ -1682,15 +1930,13 @@ class RaumkernelHelper extends EventEmitter {
     async joinGroup(roomIdentifier, zoneIdentifier) {
         const room = this.findRoom(roomIdentifier);
         if (!room) {
-            console.warn(`${LOG_PREFIX.COMMAND} joinGroup: Room not found for identifier ${roomIdentifier}`);
-            return;
+            throw new Error(`Room not found: ${roomIdentifier}`);
         }
 
         const zoneManager = this._getZoneManager();
         const deviceManager = this._getDeviceManager();
         if (!zoneManager || !deviceManager) {
-            console.error(`${LOG_PREFIX.COMMAND} joinGroup failed: managers not available`);
-            return;
+            throw new Error('ZoneManager or DeviceManager not available');
         }
 
         // Resolve target zone UDN
@@ -1699,18 +1945,21 @@ class RaumkernelHelper extends EventEmitter {
 
         // Check if target has a valid zone
         if (targetRoom) {
-            if (targetRoom.zoneUdn) {
-                targetZoneUdn = targetRoom.zoneUdn;
+            const targetRoomZoneUdn = this._getZoneUdnForRoom(targetRoom);
+            if (targetRoomZoneUdn) {
+                targetZoneUdn = targetRoomZoneUdn;
             } else {
                 // Target room exists but has no zone (likely Spotify mode) — create one
                 // and allow 4s stabilization so immediate join attempts don't silently fail.
                 const createdZoneUdn = await this._transitionRoomToUpnpZone(
                     targetRoom,
                     zoneManager,
-                    deviceManager,
                     4000
                 );
-                targetZoneUdn = createdZoneUdn || targetRoom.roomUdn;
+                if (!createdZoneUdn) {
+                    throw new Error(`Could not create zone for target room ${targetRoom.name}`);
+                }
+                targetZoneUdn = createdZoneUdn;
             }
         }
 
@@ -1737,7 +1986,7 @@ class RaumkernelHelper extends EventEmitter {
         // virtual renderer (e.g., Spotify Connect mode) and transition it to UPnP first.
         const currentZoneUdn = zoneManager.getZoneUDNFromRoomUDN(room.roomUdn);
         if (!currentZoneUdn || !deviceManager.mediaRenderersVirtual.has(currentZoneUdn)) {
-            await this._transitionRoomToUpnpZone(room, zoneManager, deviceManager);
+            await this._transitionRoomToUpnpZone(room, zoneManager);
         } else {
             await this._delay(1500);
         }
@@ -1752,7 +2001,7 @@ class RaumkernelHelper extends EventEmitter {
         if (await this._waitForRoomInZone(zoneManager, room.roomUdn, targetZoneUdn, 4000)) {
             console.log(`${LOG_PREFIX.COMMAND} Successfully joined ${room.name} to zone ${targetZoneUdn}`);
         } else {
-            console.warn(`${LOG_PREFIX.COMMAND} Room ${room.name} did not appear in zone ${targetZoneUdn} within timeout`);
+            throw new Error(`Room ${room.name} did not join zone ${targetZoneUdn} within timeout`);
         }
     }
 
@@ -1760,12 +2009,14 @@ class RaumkernelHelper extends EventEmitter {
      * Polls until a room is mapped to the expected zone UDN.
      */
     async _waitForRoomInZone(zoneManager, roomUdn, targetZoneUdn, timeoutMs = 3000) {
+        const stepMs = 250;
+        const maxIterations = Math.ceil(timeoutMs / stepMs) + 1;
         const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
+        for (let i = 0; i < maxIterations && Date.now() < deadline; i++) {
             if (zoneManager.getZoneUDNFromRoomUDN(roomUdn) === targetZoneUdn) {
                 return true;
             }
-            await this._delay(250);
+            await this._delay(stepMs);
         }
         return zoneManager.getZoneUDNFromRoomUDN(roomUdn) === targetZoneUdn;
     }
@@ -1775,48 +2026,37 @@ class RaumkernelHelper extends EventEmitter {
      * and waits for the Raumfeld host to stabilize before subsequent zone commands.
      * @returns {Promise<string|null>} Created zone UDN, or null if not confirmed
      */
-    async _transitionRoomToUpnpZone(room, zoneManager, deviceManager, stabilizeMs = 3000) {
+    async _transitionRoomToUpnpZone(room, zoneManager, stabilizeMs = 3000) {
+        if (!room) return null;
         console.log(`${LOG_PREFIX.COMMAND} Room ${room.name} has no virtual renderer (likely Spotify mode), transitioning to UPnP mode first`);
-        try {
-            await zoneManager.connectRoomToZone(room.roomUdn, '', false);
-
-            const maxAttempts = 15;
-            for (let i = 0; i < maxAttempts; i++) {
-                const newZoneUdn = zoneManager.getZoneUDNFromRoomUDN(room.roomUdn);
-                if (newZoneUdn && deviceManager.mediaRenderersVirtual.has(newZoneUdn)) {
-                    console.log(`${LOG_PREFIX.COMMAND} Room ${room.name} transitioned to UPnP mode (zone: ${newZoneUdn}), stabilizing...`);
-                    await this._delay(stabilizeMs);
-                    return newZoneUdn;
-                }
-                if (i < maxAttempts - 1) {
-                    await this._delay(500);
-                }
-            }
-            console.warn(`${LOG_PREFIX.COMMAND} Room ${room.name} may not have fully transitioned to UPnP mode`);
-        } catch (err) {
-            console.warn(`${LOG_PREFIX.COMMAND} Failed to create standalone zone for ${room.name}: ${err.message}`);
-        }
-        return null;
+        const renderer = await this._ensureVirtualRenderer(room, {
+            stabilizeMs,
+            forceNewZone: true,
+            maxAttempts: 15
+        });
+        const zm = zoneManager || this._getZoneManager();
+        return renderer ? (zm?.getZoneUDNFromRoomUDN(room.roomUdn) || null) : null;
     }
 
     async leaveGroup(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
         if (!room) {
-            console.warn(`${LOG_PREFIX.COMMAND} leaveGroup: Room not found for identifier ${roomIdentifier}`);
-            return;
+            throw new Error(`Room not found: ${roomIdentifier}`);
+        }
+
+        const zoneManager = this._getZoneManager();
+        if (!zoneManager) {
+            throw new Error('ZoneManager not available');
         }
 
         console.log(`${LOG_PREFIX.COMMAND} Removing ${room.name} (${room.roomUdn}) from zone`);
 
-        const zoneManager = this._getZoneManager();
-        if (zoneManager) {
-            try {
-                // dropRoomFromZone takes the room UDN
-                await zoneManager.dropRoomFromZone(room.roomUdn);
-            } catch (err) {
-                console.error(`${LOG_PREFIX.COMMAND} leaveGroup failed: ${err.message}`);
-                throw err;
-            }
+        try {
+            // dropRoomFromZone takes the room UDN
+            await zoneManager.dropRoomFromZone(room.roomUdn);
+        } catch (err) {
+            console.error(`${LOG_PREFIX.COMMAND} leaveGroup failed: ${err.message}`);
+            throw err;
         }
     }
 
@@ -1827,8 +2067,7 @@ class RaumkernelHelper extends EventEmitter {
         // "Source Select" (LineIn/OpticalIn/TV_ARC/...) is implemented by the
         // physical room renderer's RenderingControl service, not by the virtual
         // zone renderer. Always target the physical renderer directly.
-        const deviceManager = this._getDeviceManager();
-        const renderer = deviceManager?.mediaRenderers.get(room.rendererUdn);
+        const renderer = this._getPhysicalRendererForRoom(room);
 
         if (renderer?.upnpClient) {
             console.log(`${LOG_PREFIX.COMMAND} Setting source for ${room.name} to ${source}`);
@@ -1861,27 +2100,36 @@ class RaumkernelHelper extends EventEmitter {
      */
     async setRoomLineIn(roomIdentifier) {
         const room = this.findRoom(roomIdentifier);
-        if (!room) return;
+        if (!room) {
+            throw new Error(`Room not found: ${roomIdentifier}`);
+        }
 
-        const renderer = await this._ensureVirtualRenderer(room);
-
-        if (renderer?.loadLineIn) {
-            console.log(`${LOG_PREFIX.COMMAND} Switching ${room.name} to Line-in`);
-            try {
-                await renderer.loadLineIn(room.roomUdn);
-                if (room.rendererUdn) {
-                    this._roomCurrentSourceCache.set(room.rendererUdn, 'LineIn');
-                    // The renderer disconnects/reconnects after switching to Line-in,
-                    // and may briefly report stale (non-Line-in) URIs. Protect the
-                    // "LineIn" source from being overridden during that window.
-                    this._roomLineInGraceUntil.set(room.rendererUdn, Date.now() + 10000);
-                }
-                this._broadcastRoomStates();
-            } catch (err) {
-                console.error(`${LOG_PREFIX.COMMAND} Failed to switch ${room.name} to Line-in: ${err.message}`);
+        console.log(`${LOG_PREFIX.COMMAND} Switching ${room.name} to Line-in`);
+        try {
+            await this._withVirtualRendererRecovery(
+                room,
+                ({ isRetry } = {}) => isRetry
+                    ? (this._getZoneRendererForRoom(room) || this._ensureVirtualRenderer(room, { stabilizeMs: 500 }))
+                    : this._getPlaybackRenderer(room),
+                async (renderer) => {
+                    if (!renderer?.loadLineIn) {
+                        throw new Error(`No virtual renderer with loadLineIn for ${room.name}`);
+                    }
+                    await renderer.loadLineIn(room.roomUdn);
+                },
+                { label: 'setRoomLineIn' }
+            );
+            if (room.rendererUdn) {
+                this._roomCurrentSourceCache.set(room.rendererUdn, 'LineIn');
+                // The renderer disconnects/reconnects after switching to Line-in,
+                // and may briefly report stale (non-Line-in) URIs. Protect the
+                // "LineIn" source from being overridden during that window.
+                this._roomLineInGraceUntil.set(room.rendererUdn, Date.now() + 10000);
             }
-        } else {
-            console.warn(`${LOG_PREFIX.COMMAND} No virtual renderer with loadLineIn for ${room.name}`);
+            this._broadcastRoomStates();
+        } catch (err) {
+            console.error(`${LOG_PREFIX.COMMAND} Failed to switch ${room.name} to Line-in: ${err.message}`);
+            throw err;
         }
     }
 
@@ -1891,138 +2139,84 @@ class RaumkernelHelper extends EventEmitter {
 
     async loadUri(roomIdentifier, url) {
         const room = this.findRoom(roomIdentifier);
-        if (!room) return;
-
-        let renderer = this._getRendererForRoom(room);
-        let isNewVirtualRenderer = false;
-
-        if (!renderer?.loadUri) {
-            renderer = await this._ensureVirtualRenderer(room);
-            isNewVirtualRenderer = true;
+        if (!room) {
+            throw new Error(`Room not found: ${roomIdentifier}`);
         }
 
-        if (renderer?.loadUri) {
-            if (!isNewVirtualRenderer) {
-                await this._wakeRenderer(renderer, room);
-            }
-
-            let res;
-            try {
-                res = await renderer.loadUri(url);
-            } catch (err) {
-                console.warn(`${LOG_PREFIX.MEDIA} Initial loadUri for ${room.name} failed (${err.message}). Retrying after device wake delay...`);
-                await this._delay(1500);
-                renderer = this._getRendererForRoom(room) || renderer;
-                if (renderer?.loadUri) {
-                    res = await renderer.loadUri(url);
+        const { res, renderer } = await this._withVirtualRendererRecovery(
+            room,
+            ({ isRetry } = {}) => isRetry
+                ? (this._getZoneRendererForRoom(room) || this._ensureVirtualRenderer(room, { stabilizeMs: 500 }))
+                : this._getPlaybackRenderer(room),
+            async (currentRenderer) => {
+                if (!currentRenderer?.loadUri) {
+                    throw new Error(`No renderer available for URI load on ${room.name}`);
                 }
-            }
 
-            try {
-                if (renderer?.play) {
-                    await this._delay(500);
-                    await renderer.play();
-                }
-            } catch {
                 try {
-                    await this._delay(1000);
-                    if (renderer?.play) await renderer.play();
-                } catch { /* ignore */ }
+                    const loadResult = await currentRenderer.loadUri(url);
+                    return { res: loadResult, renderer: currentRenderer };
+                } catch (err) {
+                    // Let stale endpoint errors bubble straight to _withVirtualRendererRecovery
+                    // instead of wasting 1500ms retrying against the same dead port.
+                    if (this._isStaleEndpointError(err)) {
+                        throw err;
+                    }
+                    console.warn(`${LOG_PREFIX.MEDIA} Initial loadUri for ${room.name} failed (${err.message}). Retrying after device wake delay...`);
+                    await this._delay(1500);
+                    const retryRenderer = this._getZoneRendererForRoom(room) || currentRenderer;
+                    if (!retryRenderer?.loadUri) {
+                        throw new Error(`No renderer available for URI load retry on ${room.name}`);
+                    }
+                    const loadResult = await retryRenderer.loadUri(url);
+                    return { res: loadResult, renderer: retryRenderer };
+                }
+            },
+            { label: 'loadUri' }
+        );
+
+        try {
+            if (renderer?.play) {
+                await this._delay(500);
+                await renderer.play();
             }
-            return res;
+        } catch {
+            try {
+                await this._delay(1000);
+                if (renderer?.play) await renderer.play();
+            } catch { /* ignore */ }
+        }
+        return res;
+    }
+
+    async _loadItem(roomIdentifier, methodName, kind, itemId) {
+        const room = this.findRoom(roomIdentifier);
+        if (!room) {
+            throw new Error(`Room not found: ${roomIdentifier}`);
         }
 
-        console.error(`${LOG_PREFIX.MEDIA} No renderer for URI load: ${room.name}`);
+        return this._withVirtualRendererRecovery(
+            room,
+            ({ isRetry } = {}) => isRetry
+                ? (this._getZoneRendererForRoom(room) || this._ensureVirtualRenderer(room, { stabilizeMs: 500 }))
+                : this._getPlaybackRenderer(room),
+            async (renderer) => {
+                if (!renderer?.[methodName]) {
+                    throw new Error(`No renderer available for ${kind} load on ${room.name}`);
+                }
+                console.log(`${LOG_PREFIX.MEDIA} Loading ${kind} ${itemId} on ${room.name}`);
+                return renderer[methodName](itemId);
+            },
+            { label: methodName }
+        );
     }
 
     async loadContainer(roomIdentifier, containerId) {
-        const room = this.findRoom(roomIdentifier);
-        if (!room) return;
-
-        let renderer = this._getRendererForRoom(room);
-        let isNewVirtualRenderer = false;
-
-        if (!renderer?.loadContainer) {
-            renderer = await this._ensureVirtualRenderer(room);
-            isNewVirtualRenderer = true;
-        }
-
-        if (renderer?.loadContainer) {
-            if (!isNewVirtualRenderer) {
-                await this._wakeRenderer(renderer, room);
-            }
-            console.log(`${LOG_PREFIX.MEDIA} Loading container ${containerId} on ${room.name}`);
-            return renderer.loadContainer(containerId);
-        }
-
-        console.warn(`${LOG_PREFIX.MEDIA} No renderer for container load: ${room.name}`);
+        return this._loadItem(roomIdentifier, 'loadContainer', 'container', containerId);
     }
 
     async loadSingle(roomIdentifier, itemId) {
-        const room = this.findRoom(roomIdentifier);
-        if (!room) return;
-
-        let renderer = this._getRendererForRoom(room);
-        let isNewVirtualRenderer = false;
-
-        if (!renderer?.loadSingle) {
-            renderer = await this._ensureVirtualRenderer(room);
-            isNewVirtualRenderer = true;
-        }
-
-        if (renderer?.loadSingle) {
-            if (!isNewVirtualRenderer) {
-                await this._wakeRenderer(renderer, room);
-            }
-            console.log(`${LOG_PREFIX.MEDIA} Loading single ${itemId} on ${room.name}`);
-            return renderer.loadSingle(itemId);
-        }
-
-        console.warn(`${LOG_PREFIX.MEDIA} No renderer for single load: ${room.name}`);
-    }
-
-    /**
-     * Wakes renderer from standby state before starting playback.
-     * When targeting a specific room, only wakes that room from manual standby
-     * (never waking other zone members that were explicitly turned off into manual standby).
-     * Devices in AUTOMATIC_STANDBY (ECO mode) wake automatically via the incoming audio stream.
-     * @param {*} renderer 
-     * @param {RoomState} [room]
-     */
-    async _wakeRenderer(renderer, room = null) {
-        if (!renderer) return;
-
-        // When a target room is known, wake only that room if it is in manual standby
-        if (room) {
-            await this._wakeRoom(room, { skipEcoStandby: true });
-            return;
-        }
-
-        // Fallback when no room is passed (e.g. playSystemSound on physical renderer)
-        if (renderer.leaveStandby && !renderer.getRoomRendererUDNs) {
-            const powerState = renderer.rendererState?.PowerState;
-            // Devices in AUTOMATIC_STANDBY (ECO mode) wake automatically via audio stream
-            if (powerState && powerState.includes('STANDBY') && powerState !== 'AUTOMATIC_STANDBY') {
-                const roomUdn = renderer.roomUdn
-                    ? (typeof renderer.roomUdn === 'function' ? renderer.roomUdn() : renderer.roomUdn)
-                    : null;
-                if (await this._awaitInFlightWake(roomUdn)) {
-                    return;
-                }
-                const wakePromise = (async () => {
-                    try {
-                        await renderer.leaveStandby(false);
-                        await this._waitForRendererAwake(renderer, 3000);
-                        await this._delay(1000);
-                    } catch { /* ignore */ }
-                    finally {
-                        this._unmarkRoomWaking(roomUdn);
-                    }
-                })();
-                this._markRoomWaking(roomUdn, wakePromise);
-                await wakePromise;
-            }
-        }
+        return this._loadItem(roomIdentifier, 'loadSingle', 'single', itemId);
     }
 
     // ========================================================================
@@ -2129,14 +2323,13 @@ class RaumkernelHelper extends EventEmitter {
      * and broadcasts an update if any value changed.
      */
     async _pollCurrentSources() {
-        const deviceManager = this._getDeviceManager();
-        if (!deviceManager) return;
+        if (!this._getDeviceManager()) return;
 
         let changed = false;
         for (const room of this._rooms.values()) {
             if (!room.sourceSwitchingSupported) continue;
 
-            const renderer = deviceManager.mediaRenderers.get(room.rendererUdn);
+            const renderer = this._getPhysicalRendererForRoom(room);
             if (!renderer?.upnpClient) continue;
 
             try {
@@ -2213,33 +2406,274 @@ class RaumkernelHelper extends EventEmitter {
      * @returns {Promise<boolean>}
      */
     async _probeLineIn(renderer) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-                await new Promise((resolve, reject) => {
-                    renderer.upnpClient.callAction(
-                        "urn:upnp-org:serviceId:RenderingControl",
-                        "GetLineInStreamURL",
-                        {},
-                        (err, res) => err ? reject(err) : resolve(res)
-                    );
-                });
-                return true;
-            } catch (err) {
-                if (/socket hang up/i.test(err?.message || "")) {
-                    await new Promise(r => setTimeout(r, 500));
-                    continue;
-                }
-                // Any other error (e.g. "Line-In stream is not available (404)")
-                // means the device genuinely has no Line-in.
-                return false;
-            }
+        try {
+            await this._retryOnSocketHangUp(() => new Promise((resolve, reject) => {
+                renderer.upnpClient.callAction(
+                    "urn:upnp-org:serviceId:RenderingControl",
+                    "GetLineInStreamURL",
+                    {},
+                    (err, res) => err ? reject(err) : resolve(res)
+                );
+            }), 500);
+            return true;
+        } catch {
+            // Line-in stream is not available (e.g. 404) or transient failure persisted
+            return false;
         }
-        return false;
     }
 
     // ========================================================================
     // UTILITY METHODS
     // ========================================================================
+
+    /**
+     * Checks whether an error indicates a connection refused against a stale
+     * renderer endpoint (including Node 20+ AggregateError and wrapped causes).
+     */
+    _isStaleEndpointError(err) {
+        if (!err) return false;
+        if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED') {
+            return true;
+        }
+        if (Array.isArray(err.errors) && err.errors.some((e) => e?.code === 'ECONNREFUSED')) {
+            return true;
+        }
+        return /\bECONNREFUSED\b/i.test(err.message || '');
+    }
+
+    /**
+     * Replaces cached virtual renderers whose UDN stayed the same while their
+     * location (port) changed. node-raumkernel only checks UDN existence in
+     * cleanupDevices() and createMediaRendererRaumfeldVirtual().
+     */
+    _reconcileVirtualRendererLocations(deviceList) {
+        const deviceManager = this._getDeviceManager();
+        if (!deviceManager?.mediaRenderersVirtual ||
+            typeof deviceManager.removeDevice !== 'function' ||
+            typeof deviceManager.createDevice !== 'function') {
+            return;
+        }
+
+        const rawDevices = deviceList?.devices?.device;
+        const devices = Array.isArray(rawDevices) ? rawDevices : (rawDevices ? [rawDevices] : []);
+
+        for (const entry of devices) {
+            const udn = entry?.$?.udn;
+            const location = entry?.$?.location;
+            if (!udn || !location) continue;
+
+            const cached = deviceManager.mediaRenderersVirtual.get(udn);
+            const cachedUrl = cached?.upnpClient?.url;
+            if (cached && cachedUrl && cachedUrl !== location) {
+                console.warn(`${LOG_PREFIX.RENDERER} Virtual renderer ${udn} location changed (${cachedUrl} -> ${location}); recreating device`);
+                deviceManager.removeDevice(udn);
+                deviceManager.createDevice(location);
+            }
+        }
+    }
+
+    /**
+     * Forces a deduplicated, cooldown-guarded refresh of the Raumfeld host's
+     * device list and zone configuration, then waits briefly for a replaced
+     * virtual renderer if this caller's room is expected to have one.
+     */
+    async _refreshDevicesAndZones({ room = null, initialRenderer = null, initialUdn = null, timeoutMs = 4000, cooldownMs = 2000 } = {}) {
+        const deviceManager = this._getDeviceManager();
+        const zoneManager = this._getZoneManager();
+        if (!deviceManager && !zoneManager) return false;
+
+        const deadline = Date.now() + timeoutMs;
+
+        // Step A: shared, deduplicated host refresh
+        let refreshed = false;
+        if (this._refreshInFlight) {
+            refreshed = await this._refreshInFlight;
+        } else if (Date.now() - this._lastRefreshAt >= cooldownMs) {
+            this._lastRefreshAt = Date.now();
+            const needDevices = typeof deviceManager?.deviceListRequest === 'function' && Boolean(deviceManager.systemHost);
+            const needZones = typeof zoneManager?.zoneConfigurationRequest === 'function' && Boolean(zoneManager.systemHost);
+
+            if (needDevices || needZones) {
+                this._refreshInFlight = new Promise((resolve) => {
+                    let devicesDone = !needDevices;
+                    let zonesDone = !needZones;
+                    let settled = false;
+                    let timer = null;
+
+                    const cleanup = () => {
+                        if (timer) {
+                            clearTimeout(timer);
+                            timer = null;
+                        }
+                        this.raumkernel.off?.('deviceListChanged', onDevices);
+                        this.raumkernel.off?.('zoneConfigurationChanged', onZones);
+                    };
+
+                    const finish = (ok) => {
+                        if (settled) return;
+                        settled = true;
+                        cleanup();
+                        resolve(ok);
+                    };
+
+                    const checkDone = () => {
+                        if (devicesDone && zonesDone) {
+                            finish(true);
+                        }
+                    };
+
+                    const onDevices = () => {
+                        devicesDone = true;
+                        checkDone();
+                    };
+
+                    const onZones = () => {
+                        zonesDone = true;
+                        checkDone();
+                    };
+
+                    if (needDevices) this.raumkernel.on('deviceListChanged', onDevices);
+                    if (needZones) this.raumkernel.on('zoneConfigurationChanged', onZones);
+
+                    timer = setTimeout(() => finish(devicesDone || zonesDone), timeoutMs);
+
+                    try {
+                        if (needDevices) deviceManager.deviceListRequest('');
+                        if (needZones) zoneManager.zoneConfigurationRequest('');
+                    } catch (err) {
+                        console.warn(`${LOG_PREFIX.RENDERER} Failed to trigger device/zone refresh: ${err.message}`);
+                        finish(false);
+                    }
+                }).finally(() => {
+                    this._refreshInFlight = null;
+                });
+
+                refreshed = await this._refreshInFlight;
+            }
+        }
+
+        if (!refreshed || !room) {
+            return refreshed;
+        }
+
+        // Step B: wait only if the refreshed zone map expects a virtual renderer
+        // that is still being fetched asynchronously.
+        const expectedZoneUdn = typeof zoneManager?.getZoneUDNFromRoomUDN === 'function'
+            ? zoneManager.getZoneUDNFromRoomUDN(room.roomUdn)
+            : null;
+        if (!expectedZoneUdn) {
+            return true;
+        }
+
+        const currentRenderer = deviceManager?.mediaRenderersVirtual?.get(expectedZoneUdn);
+        if (currentRenderer) {
+            // Already replaced or unchanged (no point waiting for timeoutMs).
+            return true;
+        }
+
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            return true;
+        }
+
+        await new Promise((resolve) => {
+            let settled = false;
+            let timer = null;
+
+            const cleanup = () => {
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                this.raumkernel.off?.('mediaRendererRaumfeldVirtualAdded', onAdded);
+            };
+
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+
+            const onAdded = (udn) => {
+                if (udn === expectedZoneUdn) {
+                    finish();
+                }
+            };
+
+            this.raumkernel.on('mediaRendererRaumfeldVirtualAdded', onAdded);
+            timer = setTimeout(finish, remainingMs);
+
+            // Re-check in case it was added right before attaching the listener.
+            const latest = deviceManager?.mediaRenderersVirtual?.get(expectedZoneUdn);
+            if (latest && (expectedZoneUdn !== initialUdn || latest !== initialRenderer)) {
+                finish();
+            }
+        });
+
+        return true;
+    }
+
+    /**
+     * Executes a command against a renderer and, if a virtual renderer fails with
+     * ECONNREFUSED (stale port), refreshes device/zone state and retries once.
+     */
+    async _withVirtualRendererRecovery(room, resolveRenderer, action, { label = 'command', allowNullRetry = false } = {}) {
+        const deviceManager = this._getDeviceManager();
+        const initialRenderer = await resolveRenderer({ isRetry: false });
+        const initialUdn = initialRenderer?.udn?.() ?? null;
+        const initialUrl = initialRenderer?.upnpClient?.url ?? null;
+        const isVirtual = Boolean(initialUdn && deviceManager?.mediaRenderersVirtual?.get(initialUdn) === initialRenderer);
+
+        try {
+            return await action(initialRenderer);
+        } catch (err) {
+            if (!isVirtual || !this._isStaleEndpointError(err)) {
+                throw err;
+            }
+
+            console.warn(`${LOG_PREFIX.COMMAND} ${label} hit stale virtual renderer endpoint for ${room?.name ?? 'unknown'} (${err.message}); refreshing device/zone list and retrying once...`);
+            const refreshed = await this._refreshDevicesAndZones({ room, initialRenderer, initialUdn });
+
+            // Even when refresh is skipped due to cooldown, check whether a prior
+            // concurrent refresh already installed a replacement virtual renderer.
+            const retryRenderer = await resolveRenderer({ isRetry: true });
+            if (!retryRenderer) {
+                if (refreshed && allowNullRetry) {
+                    return await action(null);
+                }
+                throw err;
+            }
+
+            const retryUdn = retryRenderer.udn?.() ?? null;
+            const retryUrl = retryRenderer.upnpClient?.url ?? null;
+            const unchangedEndpoint =
+                (retryRenderer === initialRenderer && retryUrl === initialUrl) ||
+                (retryUdn && retryUdn === initialUdn && initialUrl && retryUrl === initialUrl);
+            if (unchangedEndpoint) {
+                throw err;
+            }
+
+            return await action(retryRenderer);
+        }
+    }
+
+    /**
+     * Retries a single idempotent UPnP call once after a short delay when the
+     * speaker closes a reused HTTP keep-alive connection ("socket hang up" / ECONNRESET).
+     */
+    async _retryOnSocketHangUp(fn, delayMs = 300) {
+        try {
+            return await fn();
+        } catch (err) {
+            const msg = `${err?.message || ''} ${err?.code || ''}`;
+            if (/socket hang up|ECONNRESET/i.test(msg)) {
+                await this._delay(delayMs);
+                return fn();
+            }
+            throw err;
+        }
+    }
 
     _getDeviceManager() {
         return this.raumkernel.managerDisposer?.deviceManager ?? null;

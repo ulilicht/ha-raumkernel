@@ -11,6 +11,10 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 
+class RaumfeldCommandError(Exception):
+    """Raised when the Raumkernel Addon returns a command failure."""
+
+
 class RaumfeldApiClient:
     """Teufel Raumfeld API Client."""
 
@@ -28,6 +32,9 @@ class RaumfeldApiClient:
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._connect_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._loop = asyncio.get_running_loop()
+        self._supports_command_ack: bool = False
+        self._request_seq: int = 0
+        self._pending_commands: dict[str, asyncio.Future[None]] = {}
 
     @property
     def connected(self) -> bool:
@@ -49,18 +56,24 @@ class RaumfeldApiClient:
                     "Connected to Teufel Raumfeld (Raumkernel Addon) at %s", url
                 )
 
-                for callback in self._connect_callbacks:
-                    try:
-                        await callback()
-                    except Exception as err:  # pylint: disable=broad-except
-                        _LOGGER.error("Error in connect callback: %s", err)
+                try:
+                    for callback in self._connect_callbacks:
+                        try:
+                            await callback()
+                        except Exception as err:  # pylint: disable=broad-except
+                            _LOGGER.error("Error in connect callback: %s", err)
 
-                # Fetch initial state
-                await self.get_zones()
-                await self.get_state()
+                    # Fetch initial state
+                    await self.get_zones()
+                    await self.get_state()
 
-                # Listen for messages - this blocks until connection is closed
-                await self._listen()
+                    # Listen for messages - this blocks until connection is closed
+                    await self._listen()
+                finally:
+                    self._fail_pending_commands(
+                        "Disconnected from Teufel Raumfeld (Raumkernel Addon)"
+                    )
+                    self._supports_command_ack = False
 
                 _LOGGER.warning(
                     "Disconnected from Teufel Raumfeld (Raumkernel Addon). "
@@ -88,8 +101,17 @@ class RaumfeldApiClient:
             # Wait before retrying
             await asyncio.sleep(5)
 
+    def _fail_pending_commands(self, message: str) -> None:
+        """Fail all pending command acknowledgement futures."""
+        for future in self._pending_commands.values():
+            if not future.done():
+                future.set_exception(ConnectionError(message))
+        self._pending_commands.clear()
+
     async def close(self) -> None:
         """Close the client."""
+        self._fail_pending_commands("Connection closed")
+        self._supports_command_ack = False
         if self._ws and not self._ws.closed:
             await self._ws.close()
         if self._session and not self._session.closed:
@@ -116,6 +138,24 @@ class RaumfeldApiClient:
 
     def _dispatch_event(self, data: dict[str, Any]) -> None:
         """Dispatch events to listeners."""
+        msg_type = data.get("type")
+        if msg_type == "fullStateUpdate" and data.get("supportsCommandAck"):
+            self._supports_command_ack = True
+        elif msg_type == "commandResult":
+            req_id = data.get("requestId")
+            future = self._pending_commands.pop(req_id, None) if req_id else None
+            if future and not future.done():
+                if data.get("ok"):
+                    future.set_result(None)
+                else:
+                    future.set_exception(
+                        RaumfeldCommandError(data.get("error") or "Command failed")
+                    )
+            return
+        elif msg_type == "error":
+            _LOGGER.error("Raumkernel Addon error: %s", data.get("error"))
+            return
+
         for listener in self._listeners:
             try:
                 listener(data)
@@ -137,17 +177,52 @@ class RaumfeldApiClient:
         """Register a coroutine to run after every (re)connect to the add-on."""
         self._connect_callbacks.append(callback)
 
-    async def send_command(self, command: str, payload: dict[str, Any]) -> None:
-        """Send a command."""
+    async def _send_ws_json(
+        self, ws: aiohttp.ClientWebSocketResponse, command: str, msg: dict[str, Any]
+    ) -> None:
+        """Send JSON over WebSocket, converting transport failures."""
+        try:
+            await ws.send_json(msg)
+        except aiohttp.ClientError as err:
+            raise ConnectionError(f"Failed to send command {command}: {err}") from err
+
+    async def send_command(
+        self,
+        command: str,
+        payload: dict[str, Any],
+        wait_for_ack: bool = False,
+        timeout: float = 25.0,
+    ) -> None:
+        """Send a command, optionally awaiting an add-on acknowledgement."""
         if not self._ws or self._ws.closed:
             _LOGGER.error(
                 "Not connected to Teufel Raumfeld (Raumkernel Addon) (ws=%s)", self._ws
             )
             raise ConnectionError("Not connected to Teufel Raumfeld (Raumkernel Addon)")
 
+        ws = self._ws
         _LOGGER.info("Sending command %s with payload %s", command, payload)
-        msg = {"command": command, "payload": payload}
-        await self._ws.send_json(msg)
+        msg: dict[str, Any] = {"command": command, "payload": payload}
+
+        if not (wait_for_ack and self._supports_command_ack):
+            await self._send_ws_json(ws, command, msg)
+            return
+
+        self._request_seq += 1
+        req_id = str(self._request_seq)
+        msg["requestId"] = req_id
+        future: asyncio.Future[None] = self._loop.create_future()
+        self._pending_commands[req_id] = future
+
+        try:
+            await self._send_ws_json(ws, command, msg)
+            await asyncio.wait_for(future, timeout=timeout)
+        except TimeoutError as err:
+            raise RaumfeldCommandError(
+                f"Timed out waiting for {command} result after {timeout}s"
+            ) from err
+        finally:
+            self._pending_commands.pop(req_id, None)
 
     async def get_zones(self) -> None:
         """Request zones."""
@@ -159,7 +234,12 @@ class RaumfeldApiClient:
 
     async def play(self, room_udn: str, stream_url: str | None = None) -> None:
         """Play."""
-        await self.send_command("play", {"roomUdn": room_udn, "streamUrl": stream_url})
+        await self.send_command(
+            "play",
+            {"roomUdn": room_udn, "streamUrl": stream_url},
+            wait_for_ack=True,
+            timeout=30.0,
+        )
 
     async def pause(self, room_udn: str) -> None:
         """Pause."""
@@ -217,16 +297,29 @@ class RaumfeldApiClient:
     async def load_container(self, room_udn: str, container_id: str) -> None:
         """Load container."""
         await self.send_command(
-            "loadContainer", {"roomUdn": room_udn, "containerId": container_id}
+            "loadContainer",
+            {"roomUdn": room_udn, "containerId": container_id},
+            wait_for_ack=True,
+            timeout=30.0,
         )
 
     async def load_single(self, room_udn: str, item_id: str) -> None:
         """Load single item."""
-        await self.send_command("loadSingle", {"roomUdn": room_udn, "itemId": item_id})
+        await self.send_command(
+            "loadSingle",
+            {"roomUdn": room_udn, "itemId": item_id},
+            wait_for_ack=True,
+            timeout=30.0,
+        )
 
     async def load_uri(self, room_udn: str, uri: str) -> None:
         """Load URI."""
-        await self.send_command("load", {"roomUdn": room_udn, "url": uri})
+        await self.send_command(
+            "load",
+            {"roomUdn": room_udn, "url": uri},
+            wait_for_ack=True,
+            timeout=35.0,
+        )
 
     async def enter_standby(self, room_udn: str) -> None:
         """Enter standby."""
@@ -252,11 +345,21 @@ class RaumfeldApiClient:
 
     async def join_group(self, room_udn: str, zone_udn: str) -> None:
         """Join a room to a zone."""
-        await self.send_command("joinGroup", {"roomUdn": room_udn, "zoneUdn": zone_udn})
+        await self.send_command(
+            "joinGroup",
+            {"roomUdn": room_udn, "zoneUdn": zone_udn},
+            wait_for_ack=True,
+            timeout=40.0,
+        )
 
     async def leave_group(self, room_udn: str) -> None:
         """Leave a zone (become standalone)."""
-        await self.send_command("leaveGroup", {"roomUdn": room_udn})
+        await self.send_command(
+            "leaveGroup",
+            {"roomUdn": room_udn},
+            wait_for_ack=True,
+            timeout=30.0,
+        )
 
     async def set_shuffle(self, room_udn: str, shuffle: bool) -> None:
         """Enable or disable shuffle."""

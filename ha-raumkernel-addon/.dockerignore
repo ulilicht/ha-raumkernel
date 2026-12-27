@@ -1,3 +1,4 @@
 node_modules
 rootfs/app/node_modules
+rootfs/app/test
 .git

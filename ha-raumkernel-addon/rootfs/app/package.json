@@ -1,10 +1,10 @@
 {
   "name": "app",
-  "version": "1.2.22",
+  "version": "1.2.23",
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix"
   },
@@ -14,7 +14,7 @@
   "type": "module",
   "dependencies": {
     "jsdom": "^28.1.0",
-    "node-raumkernel": "github:ulilicht/node-raumkernel",
+    "node-raumkernel": "git+https://github.com/ulilicht/node-raumkernel.git#daa403c88f8ec5e923012b7cacaa0079a95f308a",
     "ws": "^8.21.0"
   },
   "devDependencies": {

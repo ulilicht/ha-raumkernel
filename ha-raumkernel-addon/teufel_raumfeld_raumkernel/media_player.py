@@ -4,21 +4,24 @@ import logging
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     BrowseMedia,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     RepeatMode,
+    async_process_play_media_url,
 )
 from homeassistant.components.media_player.const import MediaClass, MediaType
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .api import RaumfeldApiClient
+from .api import RaumfeldApiClient, RaumfeldCommandError
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -394,7 +397,10 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
     async def async_media_play(self) -> None:
         """Play."""
         _LOGGER.debug("Calling async_media_play for %s", self._udn)
-        await self._client.play(self._udn)
+        try:
+            await self._client.play(self._udn)
+        except (RaumfeldCommandError, ConnectionError) as err:
+            raise HomeAssistantError(f"Failed to start playback: {err}") from err
 
     async def async_media_pause(self) -> None:
         """Pause."""
@@ -513,6 +519,8 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
             if not member_room_udn:
                 _LOGGER.warning("Member %s has no room_udn attribute", member_entity_id)
                 continue
+            if member_room_udn == self._udn:
+                continue
 
             _LOGGER.debug(
                 "Joining member %s (%s) TO master zone %s",
@@ -520,35 +528,53 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
                 member_room_udn,
                 master_zone_udn,
             )
-            await self._client.join_group(member_room_udn, master_zone_udn)
+            try:
+                await self._client.join_group(member_room_udn, master_zone_udn)
+            except (RaumfeldCommandError, ConnectionError) as err:
+                raise HomeAssistantError(
+                    f"Failed to join {member_entity_id} to group: {err}"
+                ) from err
 
     async def async_unjoin_player(self) -> None:
         """Remove this player from any group."""
         _LOGGER.info("Unjoining %s (%s)", self.name, self._udn)
-        await self._client.leave_group(self._udn)
+        try:
+            await self._client.leave_group(self._udn)
+        except (RaumfeldCommandError, ConnectionError) as err:
+            raise HomeAssistantError(f"Failed to leave group: {err}") from err
 
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
     ) -> None:
         """Play a piece of media."""
-        # Check if media_id is a URL or something else.
-        if (
-            media_type == MediaType.URL
-            or media_id.startswith("http")
-            or media_id.startswith("raumfeld-line-in")
-        ):
-            await self._client.load_uri(self._udn, media_id)
-        elif media_type in (
-            MediaType.PLAYLIST,
-            MediaType.ALBUM,
-            MediaType.ARTIST,
-            "container",
-        ):
-            await self._client.load_container(self._udn, media_id)
-        elif media_type in (MediaType.TRACK, MediaType.MUSIC, "item"):
-            await self._client.load_single(self._udn, media_id)
-        else:
-            await self._client.load_container(self._udn, media_id)
+        try:
+            if media_source.is_media_source_id(media_id):
+                play_item = await media_source.async_resolve_media(
+                    self.hass, media_id, self.entity_id
+                )
+                media_id = async_process_play_media_url(self.hass, play_item.url)
+                media_type = MediaType.URL
+
+            # Check if media_id is a URL or something else.
+            if (
+                media_type == MediaType.URL
+                or media_id.startswith("http")
+                or media_id.startswith("raumfeld-line-in")
+            ):
+                await self._client.load_uri(self._udn, media_id)
+            elif media_type in (
+                MediaType.PLAYLIST,
+                MediaType.ALBUM,
+                MediaType.ARTIST,
+                "container",
+            ):
+                await self._client.load_container(self._udn, media_id)
+            elif media_type in (MediaType.TRACK, MediaType.MUSIC, "item"):
+                await self._client.load_single(self._udn, media_id)
+            else:
+                await self._client.load_container(self._udn, media_id)
+        except (RaumfeldCommandError, ConnectionError) as err:
+            raise HomeAssistantError(f"Failed to play media: {err}") from err
 
     async def async_play_system_sound(self, sound_id: str) -> None:
         """Play a system sound on the speaker."""

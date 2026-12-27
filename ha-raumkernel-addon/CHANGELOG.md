@@ -1,3 +1,12 @@
+## 1.2.23
+
+- **Fix**: Starting playback or loading a station, URL, or favorite on a speaker that previously left a group (or has no zone) now properly creates a standalone zone and wakes the speaker itself instead of targeting the former group (#84).
+- **Fix**: Volume, mute, and standby commands for an ungrouped speaker no longer affect a former group (#84).
+- **Fix**: Commands hitting a stale virtual renderer port (`ECONNREFUSED`) now refresh the host device list and zone configuration, reconcile virtual renderers whose port changed while keeping the same UDN, and retry once automatically (#86).
+- **Fix**: `play_media` now resolves `media-source://` IDs (including `tts.speak`) to playable URLs before loading them on the speaker (#85).
+- **Fix**: Updated `node-raumkernel` to `1.2.26` (`daa403c`), fixing an unhandled `TypeError` crash on empty/invalid UPnP XML responses in `callAction`, removing deprecated `request`/`node-fetch` dependencies, fixing the `/ping` timeout with a 5 s timeout and 3-failure threshold (avoiding spurious host resets during renderer creation), and keeping `/listDevices` and `/getZones` long-polling alive after transient network errors.
+- **Improvement**: Playback, media loading, and grouping failures are now reported back to Home Assistant instead of failing silently.
+
 ## 1.2.22
 
 - **Fix**: Turning on or starting playback on a single speaker that was previously switched off while grouped now wakes only that speaker, without waking other turned-off speakers in the same group (#82).
