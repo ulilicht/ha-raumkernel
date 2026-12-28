@@ -566,7 +566,14 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
 
             if bridge_target := state.attributes.get(ATTR_BRIDGE_TARGET):
                 # Sonos proxy: mirror this room's zone onto the Sonos speaker.
+                # An idle room first takes over what the Sonos plays (if it
+                # is a track from a share the Raumfeld library has too).
                 if self._bridge:
+                    if self.state not in (
+                        MediaPlayerState.PLAYING,
+                        MediaPlayerState.PAUSED,
+                    ):
+                        await self._bridge.async_handover(bridge_target, self)
                     await self._bridge.async_attach(bridge_target, self._udn)
                 continue
 

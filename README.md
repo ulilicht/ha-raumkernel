@@ -125,6 +125,15 @@ good starting point. For tracks the offset is applied to the seek position. With
 the relay active the Sonos app shows Home Assistant as the source; the proxy player
 in HA still shows the station and title.
 
+**Sonos as master (shared music folder):** if the Sonos plays a track from a
+network share that the Raumfeld library indexes too, and you group Raumfeld rooms
+from the proxy player (or join the proxy from an *idle* Raumfeld room), the
+Raumfeld zone takes the track over: it starts the share's folder at that track
+and at the Sonos' position, and the Sonos then follows the zone as usual. The
+file path below the share folder is matched with the Raumfeld folder
+"`<folder> on <host>`" in *My Music → By Folder*. Other Sonos sources (Spotify,
+Sonos radio, AirPlay) cannot be handed over; then the Sonos follows the zone.
+
 Limitations: the two systems use independent streams, so sync is close but not
 sample-accurate.
 Only sources with an HTTP stream can be mirrored (TuneIn/radio, Raumfeld library,

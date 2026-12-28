@@ -44,6 +44,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import ATTR_BRIDGE_TARGET, CONF_SONOS_ENTITIES, DOMAIN
+from .handover import ShareHandover
 from .relay import StreamRelay, has_audio_path
 from .sync import DEFAULT_SEEK_LATENCY_S, TrackAligner
 
@@ -134,6 +135,7 @@ class SonosBridgeManager:
         self.track_offsets: dict[str, float] = {}
         self.seek_latency: dict[str, float] = {}
         self.aligner = TrackAligner(hass)
+        self.handover = ShareHandover(hass, client, self.aligner)
         self._align_tasks: dict[str, asyncio.Task] = {}
         # Sonos coordinators we muted for alignment (to restore afterwards).
         self._muted_by_us: set[str] = set()
@@ -183,6 +185,7 @@ class SonosBridgeManager:
             target.update(
                 {s: float(v) for s, v in data.get(key, {}).items() if s in self.targets}
             )
+        self.handover.rf_host = data.get("rf_host")
 
     def _save(self) -> None:
         self._store.async_delay_save(
@@ -191,6 +194,7 @@ class SonosBridgeManager:
                 "offsets": dict(self.offsets),
                 "track_offsets": dict(self.track_offsets),
                 "seek_latency": dict(self.seek_latency),
+                "rf_host": self.handover.rf_host,
             },
             1.0,
         )
@@ -296,6 +300,31 @@ class SonosBridgeManager:
             self._sent.pop(s, None)
         self._refresh_entities(anchor_udn)
         self.schedule_sync(anchor_udn, delay=0.1)
+
+    async def async_handover(self, sonos: str, room: Any) -> bool:
+        """Let ``room`` take over the share track ``sonos`` is playing.
+
+        Used when the Sonos is the group's master: the Raumfeld zone starts
+        the same file (and its folder) at the Sonos' position; the Sonos is
+        then attached and follows the zone.  Best effort: on any failure the
+        Sonos simply follows whatever the zone plays.
+        """
+        if sonos not in self.targets:
+            return False
+        hosts = []
+        for player in self.rooms.values():
+            for url in (player.media_content_id, player.media_image_url):
+                if url and url.startswith("http"):
+                    hosts.append(urlsplit(url).hostname)
+        known = self.handover.rf_host
+        try:
+            done = await self.handover.async_handover(sonos, room, hosts)
+        except Exception:  # noqa: BLE001 - never break grouping over this
+            _LOGGER.exception("Sonos bridge: handover of %s failed", sonos)
+            return False
+        if self.handover.rf_host != known:
+            self._save()
+        return done
 
     async def async_detach(self, sonos: str, stop: bool = True) -> None:
         anchor = self._attached.pop(sonos, None)
@@ -1030,6 +1059,9 @@ class SonosBridgePlayer(MediaPlayerEntity):
             # Sonos as "master" of Raumfeld rooms: the first Raumfeld room
             # becomes the zone the others (and this Sonos) join.
             anchor = rf_rooms.pop(0)
+            # If the Sonos plays a track from a share Raumfeld indexes too,
+            # the zone takes it over; otherwise the Sonos follows the zone.
+            await self._manager.async_handover(self.target, anchor)
             await self._manager.async_attach(self.target, anchor.room_udn)
 
         if anchor is not None:
