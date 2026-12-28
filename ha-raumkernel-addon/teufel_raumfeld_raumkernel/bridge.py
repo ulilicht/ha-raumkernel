@@ -57,6 +57,10 @@ STORAGE_VERSION = 1
 # Raumfeld zones pass through short TRANSITIONING / empty-URI phases on every
 # track or station change; wait for them to settle before mirroring.
 SYNC_DEBOUNCE_S = 1.0
+# A new track/station URI while playing is acted on almost immediately.
+FAST_SYNC_S = 0.3
+# A non-HTTP source must still be there this much later to count.
+UNSUPPORTED_CONFIRM_S = 2.0
 # After we start a stream on a Sonos, ignore "foreign content" detection for a
 # while (the Sonos reports intermediate states while buffering).
 FOREIGN_GRACE_S = 20.0
@@ -153,6 +157,9 @@ class SonosBridgeManager:
         # sonos entities we put into a native Sonos group ourselves
         self._bridge_grouped: set[str] = set()
         self._pending: dict[str, Callable[[], None]] = {}
+        self._pending_at: dict[str, float] = {}
+        # anchor -> non-HTTP URI seen once (confirmed on the next sync)
+        self._unsupported_seen: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self.status: dict[str, str] = {}
 
@@ -334,25 +341,48 @@ class SonosBridgeManager:
         # The update may concern any room of a zone; anchors in it must follow.
         room = self.rooms.get(room_udn)
         udns = self._zone_udns(room) if room else {room_udn}
-        for sonos, anchor in list(self._attached.items()):
-            if anchor in udns:
-                self.schedule_sync(anchor)
-                # Title, artwork and buttons of the proxy follow the zone.
-                proxy = self.proxies.get(sonos)
-                if proxy and proxy.hass and proxy.entity_id:
-                    proxy.async_write_ha_state()
+        for sonos, anchor_udn in list(self._attached.items()):
+            if anchor_udn not in udns:
+                continue
+            self.schedule_sync(anchor_udn, delay=self._sync_delay(anchor_udn))
+            # Title, artwork and buttons of the proxy follow the zone.
+            proxy = self.proxies.get(sonos)
+            if proxy and proxy.hass and proxy.entity_id:
+                proxy.async_write_ha_state()
+
+    def _sync_delay(self, anchor_udn: str) -> float:
+        """React fast to a new track/station, debounce everything else."""
+        anchor = self.rooms.get(anchor_udn)
+        targets = self.attached_to(anchor_udn)
+        if anchor is None or not targets:
+            return SYNC_DEBOUNCE_S
+        uri = anchor.media_content_id or ""
+        if (
+            anchor.state == MediaPlayerState.PLAYING
+            and uri.startswith(("http://", "https://"))
+            and self._sent.get(targets[0]) != uri
+        ):
+            return FAST_SYNC_S
+        return SYNC_DEBOUNCE_S
 
     @callback
     def schedule_sync(self, anchor_udn: str, delay: float = SYNC_DEBOUNCE_S) -> None:
-        if cancel := self._pending.pop(anchor_udn, None):
-            cancel()
+        """Schedule a sync; a pending one is never pushed further out."""
+        loop_time = self.hass.loop.time()
+        pending = self._pending.get(anchor_udn)
+        if pending and self._pending_at.get(anchor_udn, 0) <= loop_time + delay:
+            return
+        if pending:
+            pending()
 
         @callback
         def _fire(_now: Any) -> None:
             self._pending.pop(anchor_udn, None)
+            self._pending_at.pop(anchor_udn, None)
             self.hass.async_create_task(self._async_sync(anchor_udn))
 
         self._pending[anchor_udn] = async_call_later(self.hass, delay, _fire)
+        self._pending_at[anchor_udn] = loop_time + delay
 
     async def _async_sync(self, anchor_udn: str) -> None:
         lock = self._locks.setdefault(anchor_udn, asyncio.Lock())
@@ -386,6 +416,16 @@ class SonosBridgeManager:
 
         if state == MediaPlayerState.PLAYING:
             if not uri.startswith(("http://", "https://")):
+                # Track changes pass through empty / container URIs: only an
+                # unsupported source that persists counts (Spotify, Line-in).
+                if self._unsupported_seen.get(anchor_udn) != uri:
+                    self._unsupported_seen[anchor_udn] = uri
+                    if prev:
+                        self._anchor_seen[anchor_udn] = prev
+                    else:
+                        self._anchor_seen.pop(anchor_udn, None)
+                    self.schedule_sync(anchor_udn, delay=UNSUPPORTED_CONFIRM_S)
+                    return
                 _LOGGER.info(
                     "Sonos bridge: zone of %s plays %r which cannot be mirrored "
                     "(no HTTP stream, e.g. Spotify Connect / Line-in)",
@@ -398,6 +438,7 @@ class SonosBridgeManager:
                     self._sent.pop(coordinator, None)
                 return
 
+            self._unsupported_seen.pop(anchor_udn, None)
             if self._sent.get(coordinator) != uri:
                 # New track / station (or freshly attached).
                 await self._start(coordinator, anchor, uri, radio)
