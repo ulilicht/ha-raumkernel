@@ -22,7 +22,8 @@ from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import RaumfeldApiClient, RaumfeldCommandError
-from .const import DOMAIN
+from .bridge import SonosBridgeManager, SonosBridgePlayer
+from .const import ATTR_BRIDGE_TARGET, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,8 +35,13 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Teufel Raumfeld media player."""
     client: RaumfeldApiClient = hass.data[DOMAIN][entry.entry_id]
+    bridge: SonosBridgeManager = hass.data[f"{DOMAIN}_bridge"][entry.entry_id]
 
     platform = entity_platform.async_get_current_platform()
+
+    # Sonos speakers exposed as Raumfeld-groupable proxy players.
+    if bridge.targets:
+        async_add_entities([SonosBridgePlayer(bridge, t) for t in bridge.targets])
 
     platform.async_register_entity_service(
         "play_system_sound",
@@ -55,7 +61,7 @@ async def async_setup_entry(
             for room in rooms:
                 if room["udn"] not in known_udns:
                     known_udns.add(room["udn"])
-                    new_entities.append(RaumfeldMediaPlayer(client, room))
+                    new_entities.append(RaumfeldMediaPlayer(client, room, bridge))
 
             if new_entities:
                 async_add_entities(new_entities)
@@ -66,7 +72,7 @@ async def async_setup_entry(
             for room in rooms:
                 if room["udn"] not in known_udns:
                     known_udns.add(room["udn"])
-                    new_entities.append(RaumfeldMediaPlayer(client, room))
+                    new_entities.append(RaumfeldMediaPlayer(client, room, bridge))
             if new_entities:
                 async_add_entities(new_entities)
 
@@ -80,9 +86,15 @@ async def async_setup_entry(
 class RaumfeldMediaPlayer(MediaPlayerEntity):
     """Teufel Raumfeld Media Player Entity."""
 
-    def __init__(self, client: RaumfeldApiClient, room_data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        client: RaumfeldApiClient,
+        room_data: dict[str, Any],
+        bridge: SonosBridgeManager | None = None,
+    ) -> None:
         """Initialize."""
         self._client = client
+        self._bridge = bridge
         self._udn = room_data["udn"]
         self._attr_name = room_data.get("name")
         self._attr_unique_id = self._udn
@@ -101,13 +113,38 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
             "model": "Raumfeld Room",
         }
 
+    # Read-only accessors used by the Sonos bridge.
+    @property
+    def room_udn(self) -> str:
+        """Return the room UDN."""
+        return self._udn
+
+    @property
+    def zone_member_udns(self) -> list[str]:
+        """Return the room UDNs of this room's zone."""
+        return self._zone_members
+
+    @property
+    def current_zone_udn(self) -> str | None:
+        """Return the zone UDN."""
+        return self._current_zone_udn
+
+    @property
+    def upnp_class(self) -> str:
+        """Return the UPnP class of the current item."""
+        return self._upnp_class
+
     async def async_added_to_hass(self) -> None:
         """Run when this Entity has been added to HA."""
         self._client.register_listener(self._handle_event)
+        if self._bridge:
+            self._bridge.register_room(self)
 
     async def async_will_remove_from_hass(self) -> None:
         """Run when this Entity is being removed from HA."""
         self._client.unregister_listener(self._handle_event)
+        if self._bridge:
+            self._bridge.unregister_room(self)
 
     @callback
     def _handle_event(self, data: dict[str, Any]) -> None:
@@ -118,6 +155,8 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
                 if room["udn"] == self._udn:
                     self.update_state(room)
                     self.async_write_ha_state()
+                    if self._bridge:
+                        self._bridge.room_updated(self._udn)
                     break
         elif data.get("type") == "fullStateUpdate":
             rooms = data.get("payload", {}).get("availableRooms", [])
@@ -125,6 +164,8 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
                 if room["udn"] == self._udn:
                     self.update_state(room)
                     self.async_write_ha_state()
+                    if self._bridge:
+                        self._bridge.room_updated(self._udn)
                     break
 
     def update_state(self, room_data: dict[str, Any]) -> None:
@@ -359,11 +400,16 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
     @property
     def group_members(self) -> list[str] | None:
         """Return a list of entity IDs that are in the same group."""
-        if not self._zone_members or len(self._zone_members) <= 1:
+        bridged = (
+            self._bridge.proxies_in_zone_of(self) if self._bridge and self.hass else []
+        )
+        if (not self._zone_members or len(self._zone_members) <= 1) and not bridged:
             return None
 
         # Resolve UDNs to Entity IDs
         members = []
+        if not self._zone_members and self.entity_id:
+            members.append(self.entity_id)
 
         # Get all media_player entities
         all_states = self.hass.states.async_all("media_player")
@@ -387,12 +433,15 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
             if room_udn in self._zone_members:
                 members.append(state.entity_id)
 
+        # Sonos proxies attached to this zone (Sonos bridge).
+        members.extend(m for m in bridged if m not in members)
+
         _LOGGER.debug(
             "[group_members] Entity %s: resolved members=%s",
             self.entity_id,
             members,
         )
-        return members if members else None
+        return members if len(members) > 1 else None
 
     async def async_media_play(self) -> None:
         """Play."""
@@ -513,6 +562,12 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
             state = self.hass.states.get(member_entity_id)
             if not state:
                 _LOGGER.warning("Could not find state for member %s", member_entity_id)
+                continue
+
+            if bridge_target := state.attributes.get(ATTR_BRIDGE_TARGET):
+                # Sonos proxy: mirror this room's zone onto the Sonos speaker.
+                if self._bridge:
+                    await self._bridge.async_attach(bridge_target, self._udn)
                 continue
 
             member_room_udn = state.attributes.get("room_udn")

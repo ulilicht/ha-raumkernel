@@ -33,5 +33,16 @@
                 }
             }
         }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Sonos bridge",
+                "description": "Select Sonos speakers that should be groupable with Raumfeld rooms. Each one gets a proxy player in this integration that can join Raumfeld zones. Sync is approximate (separate streams; tune it with the Sync offset entity), and only sources with an HTTP stream (radio, library) can be mirrored; Spotify Connect and Line-in cannot.",
+                "data": {
+                    "sonos_entities": "Sonos players"
+                }
+            }
+        }
     }
 }
