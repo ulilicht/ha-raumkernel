@@ -139,7 +139,7 @@ class _RelayLookup:
 
     async def handle(self, request, token):
         """Serve a relayed stream."""
-        key = token.removesuffix(".mp3")
+        key = token.split(".", 1)[0]
         for bridge in self._hass.data.get(f"{DOMAIN}_bridge", {}).values():
             if key in bridge.relay.sessions:
                 return await bridge.relay.handle(request, token)

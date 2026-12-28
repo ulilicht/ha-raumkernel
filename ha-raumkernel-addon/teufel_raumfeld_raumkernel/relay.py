@@ -14,6 +14,12 @@ stream through Home Assistant instead, and the relay shifts it:
 
 Only the raw audio is forwarded (no ICY metadata is requested), so MP3 / AAC
 (ADTS) streams pass through unchanged apart from the trimmed start.
+
+Tracks (e.g. the Raumfeld library) are relayed as well, without any shift:
+the Raumfeld MediaServer serves them as ``/redirect?uri=…`` with chunked
+encoding and no usable range support, which Sonos rejects ("UPnP error 714
+Illegal MIME-Type").  The relay offers them under a path with a file
+extension, with Content-Length and byte-range support (needed for seeking).
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ import logging
 import re
 import secrets
 from dataclasses import dataclass, field
+from urllib.parse import unquote, urlsplit
 
 from aiohttp import ClientError, ClientTimeout, web
 from homeassistant.components.http import HomeAssistantView
@@ -42,6 +49,23 @@ DEFAULT_BYTES_PER_S = 16000  # 128 kbit/s, used when the server gives no icy-br
 MAX_SESSIONS = 16
 _PLAYLIST_TYPES = ("mpegurl", "scpls", "text/", "x-pls", "playlist")
 _URL_RE = re.compile(r"(https?://[^\s\"'<>]+)")
+_EXT_RE = re.compile(
+    r"\.(mp3|flac|m4a|aac|ogg|oga|opus|wav|aiff?|wma)(?![a-z0-9])", re.I
+)
+_TOTAL_RE = re.compile(r"/(\d+)\s*$")
+_RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+
+
+def audio_extension(url: str) -> str | None:
+    """File extension of an audio URL, looking into encoded query strings too."""
+    matches = _EXT_RE.findall(unquote(unquote(url)))
+    return matches[-1].lower() if matches else None
+
+
+def has_audio_path(url: str) -> bool:
+    """True if the URL *path* ends in an audio file extension (Sonos needs it)."""
+    path = urlsplit(url).path
+    return bool(_EXT_RE.search(path)) and _EXT_RE.search(path).end() == len(path)
 
 
 @dataclass
@@ -50,6 +74,7 @@ class RelaySession:
 
     upstream: str
     offset_s: float
+    track: bool = False
     stats: dict = field(default_factory=dict)
 
 
@@ -60,13 +85,14 @@ class StreamRelay:
         self.hass = hass
         self.sessions: dict[str, RelaySession] = {}
 
-    def create(self, upstream: str, offset_s: float) -> str:
-        """Register a stream, return its relay path."""
+    def create(self, upstream: str, offset_s: float = 0.0, track: bool = False) -> str:
+        """Register a stream (or track), return its relay path."""
         token = secrets.token_urlsafe(12)
-        self.sessions[token] = RelaySession(upstream, offset_s)
+        self.sessions[token] = RelaySession(upstream, offset_s, track)
         while len(self.sessions) > MAX_SESSIONS:
             self.sessions.pop(next(iter(self.sessions)))
-        return f"{RELAY_PATH}/{token}.mp3"
+        ext = (audio_extension(upstream) if track else None) or "mp3"
+        return f"{RELAY_PATH}/{token}.{ext}"
 
     async def _resolve(self, url: str):
         """Open the upstream, following playlist files (TuneIn Tune.ashx, pls, m3u)."""
@@ -93,10 +119,11 @@ class StreamRelay:
         raise ClientError("too many playlist redirects")
 
     async def handle(self, request: web.Request, token: str) -> web.StreamResponse:
-        token = token.removesuffix(".mp3")
-        relay = self.sessions.get(token)
+        relay = self.sessions.get(token.split(".", 1)[0])
         if relay is None:
             raise web.HTTPNotFound
+        if relay.track:
+            return await self._handle_track(request, relay)
 
         try:
             upstream = await self._resolve(relay.upstream)
@@ -194,6 +221,72 @@ class StreamRelay:
             upstream.release()
         return response
 
+    async def _handle_track(
+        self, request: web.Request, relay: RelaySession
+    ) -> web.StreamResponse:
+        """Serve a finite file with Content-Length and byte ranges."""
+        try:
+            upstream = await self._resolve(relay.upstream)
+        except (ClientError, TimeoutError) as err:
+            _LOGGER.warning("Sonos relay: cannot open %s: %s", relay.upstream, err)
+            raise web.HTTPBadGateway from err
+
+        total: int | None = None
+        if match := _TOTAL_RE.search(upstream.headers.get("Content-Range", "")):
+            total = int(match.group(1))
+        elif upstream.headers.get("Content-Length", "").isdigit():
+            total = int(upstream.headers["Content-Length"])
+
+        start, end = 0, (total - 1) if total else None
+        if total and (rng := _RANGE_RE.match(request.headers.get("Range", ""))):
+            start = int(rng.group(1))
+            if rng.group(2):
+                end = min(int(rng.group(2)), total - 1)
+            if start >= total:
+                upstream.release()
+                raise web.HTTPRequestRangeNotSatisfiable(
+                    headers={"Content-Range": f"bytes */{total}"}
+                )
+
+        headers = {
+            "Content-Type": upstream.headers.get("Content-Type", "audio/mpeg"),
+            "Accept-Ranges": "bytes",
+        }
+        status = 200
+        if total:
+            headers["Content-Length"] = str(end - start + 1)
+            if start or end != total - 1:
+                status = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        response = web.StreamResponse(status=status, headers=headers)
+        await response.prepare(request)
+        if request.method == "HEAD":
+            upstream.release()
+            return response
+
+        remaining = (end - start + 1) if total else None
+        skip = start
+        try:
+            # The Raumfeld relay ignores Range requests, so skip by reading.
+            while chunk := await upstream.content.readany():
+                if skip:
+                    if len(chunk) <= skip:
+                        skip -= len(chunk)
+                        continue
+                    chunk = chunk[skip:]
+                    skip = 0
+                if remaining is not None:
+                    chunk = chunk[:remaining]
+                    remaining -= len(chunk)
+                await response.write(chunk)
+                if remaining == 0:
+                    break
+        except (ConnectionResetError, asyncio.CancelledError, ClientError):
+            pass
+        finally:
+            upstream.release()
+        return response
+
 
 def _frame_sync(buf: bytearray, pos: int) -> int:
     """Move `pos` forward to the next MP3/ADTS frame sync (0xFFE / 0xFFF)."""
@@ -215,4 +308,9 @@ class RelayView(HomeAssistantView):
         self._relay = relay
 
     async def get(self, request: web.Request, token: str) -> web.StreamResponse:
+        """Stream the relayed audio."""
+        return await self._relay.handle(request, token)
+
+    async def head(self, request: web.Request, token: str) -> web.StreamResponse:
+        """Headers only (Sonos probes tracks before playing)."""
         return await self._relay.handle(request, token)

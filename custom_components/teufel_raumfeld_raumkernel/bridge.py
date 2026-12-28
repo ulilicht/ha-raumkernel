@@ -44,7 +44,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import ATTR_BRIDGE_TARGET, CONF_SONOS_ENTITIES, DOMAIN
-from .relay import StreamRelay
+from .relay import StreamRelay, has_audio_path
 
 if TYPE_CHECKING:
     from .api import RaumfeldApiClient
@@ -399,10 +399,25 @@ class SonosBridgeManager:
             return None
         return base.rstrip("/") + self.relay.create(uri, offset)
 
+    def _track_uri(self, uri: str) -> str | None:
+        """Relay URL for tracks whose URL Sonos would reject (no file extension)."""
+        if has_audio_path(uri):
+            return None
+        try:
+            base = get_url(
+                self.hass, allow_external=False, allow_cloud=False, allow_ip=True
+            )
+        except NoURLAvailableError:
+            return None
+        return base.rstrip("/") + self.relay.create(uri, track=True)
+
     async def _start(
         self, coordinator: str, anchor: Any, uri: str, radio: bool
     ) -> None:
-        play_uri = (self._relayed_uri(coordinator, uri) if radio else None) or uri
+        if radio:
+            play_uri = self._relayed_uri(coordinator, uri) or uri
+        else:
+            play_uri = self._track_uri(uri) or uri
         sonos_uri = _sonos_uri(play_uri, radio)
         _LOGGER.info("Sonos bridge: %s ← %s (%s)", coordinator, sonos_uri, anchor.name)
         self._sent[coordinator] = uri
@@ -415,7 +430,8 @@ class SonosBridgeManager:
             media_content_type="music",
         )
         if not ok:
-            self._sent.pop(coordinator, None)
+            # Keep _sent: the same URI is not retried on every zone update
+            # (only on the next track/station change or play press).
             self._set_status([coordinator], STATUS_ERROR)
             return
         if not radio:
