@@ -522,8 +522,9 @@ class SonosBridgeManager:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # pylint: disable=broad-except
-                # Fine sync is best effort; playback goes on unaligned.
+                # Fine sync is best effort: fall back to a plain seek.
                 _LOGGER.warning("Sonos bridge: fine sync failed: %s", err)
+                await self._seek_to_anchor(coordinator, anchor)
             finally:
                 # Give the sound back, unless a newer alignment took over
                 # (it keeps the Sonos muted until it is done itself).
