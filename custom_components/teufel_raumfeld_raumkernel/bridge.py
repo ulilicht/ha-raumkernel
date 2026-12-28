@@ -412,7 +412,6 @@ class SonosBridgeManager:
                 else:
                     await self._mute_for_align(coordinator)
                     await self._call("media_play", coordinator)
-                    await self._seek_to_anchor(coordinator, anchor)
                     self._schedule_align(coordinator, anchor)
             self._set_status(targets, STATUS_MIRRORING)
         else:
@@ -475,7 +474,6 @@ class SonosBridgeManager:
             await self._unmute_after_align(coordinator)
             return
         if not radio:
-            await self._seek_to_anchor(coordinator, anchor)
             self._schedule_align(coordinator, anchor)
 
     async def _mute_for_align(self, coordinator: str) -> None:
@@ -504,7 +502,6 @@ class SonosBridgeManager:
 
         async def _run() -> None:
             try:
-                await asyncio.sleep(1.5)  # let both settle after start / seek
                 if self._sent.get(coordinator) != uri:
                     return
                 latency = await self.aligner.async_align(
@@ -514,8 +511,12 @@ class SonosBridgeManager:
                     -self.track_offsets.get(coordinator, 0.0),
                     self.seek_latency.get(coordinator, DEFAULT_SEEK_LATENCY_S),
                     anchor.media_duration,
+                    on_aligned=lambda: self._unmute_after_align(coordinator),
                 )
-                if latency is not None:
+                if latency is None:
+                    # No fine sync possible: fall back to a plain seek.
+                    await self._seek_to_anchor(coordinator, anchor)
+                else:
                     self.seek_latency[coordinator] = round(latency, 3)
                     self._save()
             except asyncio.CancelledError:

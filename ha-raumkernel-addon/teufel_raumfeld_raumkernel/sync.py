@@ -33,9 +33,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 _LOGGER = logging.getLogger(__name__)
 
 RAUMFELD_CONFIG_PORT = 47365
-ALIGN_TOLERANCE_S = 0.08
+ALIGN_TOLERANCE_S = 0.1
+LEARN_GAIN = 0.5
 MAX_ITERATIONS = 4
-MEASURE_S = 3.2
 POLL_S = 0.03
 DEFAULT_SEEK_LATENCY_S = 0.25
 
@@ -157,30 +157,57 @@ class TrackAligner:
 
     # -------------------------------------------------------------- measure
 
-    async def _phase(self, poll) -> float | None:
-        """Monotonic time at which the counter showed 0 (pos(t) = t - phase)."""
+    async def _phase(self, poll, max_s: float, ticks: int) -> float | None:
+        """Monotonic time at which the counter showed 0 (pos(t) = t - phase).
+
+        Stops as soon as `ticks` second-ticks were seen (one tick already
+        gives ~0.03 s precision; more only smooth the jitter).
+        """
         loop = asyncio.get_running_loop()
-        ticks: list[float] = []
+        seen: list[float] = []
         last = None
-        end = loop.time() + MEASURE_S
-        while loop.time() < end:
+        end = loop.time() + max_s
+        while loop.time() < end and len(seen) < ticks:
             now = loop.time()
             pos = await poll()
             if pos is not None and last is not None and pos == last + 1:
-                ticks.append(now - pos)
+                seen.append(now - pos)
             last = pos
             await asyncio.sleep(POLL_S)
-        return statistics.median(ticks) if ticks else None
+        return statistics.median(seen) if seen else None
 
-    async def _delta(self, rf_url: str, soco: Any) -> tuple[float, float] | None:
-        """(rf phase, sonos_counter - rf_counter)."""
-        rf_phase, so_phase = await asyncio.gather(
-            self._phase(lambda: self._rf_position(rf_url)),
-            self._phase(lambda: self._sonos_position(soco)),
-        )
-        if rf_phase is None or so_phase is None:
-            return None
-        return rf_phase, rf_phase - so_phase
+    async def _wait_playing(self, soco: Any, max_s: float = 8.0) -> bool:
+        def _state() -> str:
+            try:
+                return soco.get_current_transport_info()["current_transport_state"]
+            except Exception:  # pylint: disable=broad-except
+                return ""
+
+        loop = asyncio.get_running_loop()
+        end = loop.time() + max_s
+        while loop.time() < end:
+            if await self.hass.async_add_executor_job(_state) == "PLAYING":
+                return True
+            await asyncio.sleep(0.1)
+        return False
+
+    async def _timed_seek(
+        self, soco: Any, rf_phase: float, target_s: float, latency_s: float
+    ) -> bool:
+        """Seek the Sonos to a whole second, timed against the zone's counter."""
+        loop = asyncio.get_running_loop()
+        rf_now = loop.time() - rf_phase
+        # Next whole second that leaves enough time to fire (latency + margin).
+        seek_to = int(rf_now + target_s + latency_s + 0.3) + 1
+        fire_at = rf_phase + (seek_to - target_s) - latency_s
+        await asyncio.sleep(max(0.0, fire_at - loop.time()))
+        hms = f"{seek_to // 3600}:{seek_to % 3600 // 60:02d}:{seek_to % 60:02d}"
+        try:
+            await self.hass.async_add_executor_job(soco.seek, hms)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("Sonos bridge: seek failed: %s", err)
+            return False
+        return True
 
     # ---------------------------------------------------------------- align
 
@@ -192,8 +219,13 @@ class TrackAligner:
         target_s: float,
         latency_s: float,
         duration_s: float | None,
+        on_aligned=None,
     ) -> float | None:
-        """Align; return the (re-)learned seek latency, None if not possible."""
+        """Align; return the (re-)learned seek latency, None if not possible.
+
+        `on_aligned` is awaited when alignment is finished (used to unmute),
+        so correction seeks happen while the Sonos is still muted.
+        """
         rf_url = await self._zone_control_url(rf_host, zone_udn)
         soco = self._soco(sonos_entity_id)
         if not rf_url or soco is None:
@@ -203,49 +235,42 @@ class TrackAligner:
                 soco is not None,
             )
             return None
+        # The zone plays steadily: its counter phase is measured once.
+        rf_phase, playing = await asyncio.gather(
+            self._phase(lambda: self._rf_position(rf_url), 2.5, 1),
+            self._wait_playing(soco),
+        )
+        if rf_phase is None or not playing:
+            return None
         loop = asyncio.get_running_loop()
-        for iteration in range(MAX_ITERATIONS):
-            measured = await self._delta(rf_url, soco)
-            if measured is None:
-                return None
-            rf_phase, delta = measured
-            error = delta - target_s
-            _LOGGER.info(
-                "Sonos bridge: %s offset to Raumfeld %+.2fs (target %+.2fs)",
-                sonos_entity_id,
-                delta,
-                target_s,
-            )
-            if abs(error) < ALIGN_TOLERANCE_S:
-                return latency_s
-            # Whole second T a few seconds ahead, fired when the zone is at
-            # T - target, minus the time the seek takes.
-            rf_now = loop.time() - rf_phase
-            seek_to = int(rf_now + target_s) + 3
-            if duration_s and seek_to > duration_s - 3:
-                return latency_s
-            fire_at = rf_phase + (seek_to - target_s) - latency_s
-            await asyncio.sleep(max(0.0, fire_at - loop.time()))
-            hms = f"{seek_to // 3600}:{seek_to % 3600 // 60:02d}:{seek_to % 60:02d}"
-            try:
-                await self.hass.async_add_executor_job(soco.seek, hms)
-            except Exception as err:  # pylint: disable=broad-except
-                _LOGGER.warning("Sonos bridge: seek failed: %s", err)
-                return None
-            await asyncio.sleep(1.0)
-            after = await self._delta(rf_url, soco)
-            if after is None:
-                return None
-            residual = after[1] - target_s
-            # Sonos still behind (residual < 0) → fire earlier next time.
-            latency_s = min(1.5, max(0.0, latency_s - residual))
-            _LOGGER.info(
-                "Sonos bridge: aligned %s, residual %+.2fs (latency %.2fs, try %d)",
-                sonos_entity_id,
-                residual,
-                latency_s,
-                iteration + 1,
-            )
-            if abs(residual) < ALIGN_TOLERANCE_S:
-                return latency_s
-        return latency_s
+        if duration_s and loop.time() - rf_phase > duration_s - 4:
+            return latency_s
+
+        try:
+            for attempt in range(MAX_ITERATIONS):
+                if not await self._timed_seek(soco, rf_phase, target_s, latency_s):
+                    return None
+                await asyncio.sleep(0.3)
+                so_phase = await self._phase(lambda: self._sonos_position(soco), 2.0, 1)
+                if so_phase is None:
+                    return latency_s
+                residual = (rf_phase - so_phase) - target_s
+                # Seek latency jitters by ~0.1 s: learn it with half gain.
+                # Sonos still behind (residual < 0) → fire earlier next time.
+                latency_s = min(1.5, max(0.0, latency_s - residual * LEARN_GAIN))
+                _LOGGER.info(
+                    "Sonos bridge: aligned %s, residual %+.2fs (latency %.2fs, try %d)",
+                    sonos_entity_id,
+                    residual,
+                    latency_s,
+                    attempt + 1,
+                )
+                if abs(residual) < ALIGN_TOLERANCE_S:
+                    return latency_s
+                if duration_s and loop.time() - rf_phase > duration_s - 4:
+                    break
+            return latency_s
+        finally:
+            # Sound back only when done: correction seeks stay inaudible.
+            if on_aligned is not None:
+                await on_aligned()
