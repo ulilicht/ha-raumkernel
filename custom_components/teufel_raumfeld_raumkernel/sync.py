@@ -67,6 +67,8 @@ class TrackAligner:
         self.hass = hass
         # zone UDN -> AVTransport control URL of the zone renderer
         self._control_urls: dict[str, str] = {}
+        # sonos entity -> did the last alignment hit on the first seek?
+        self.first_try_ok: dict[str, bool] = {}
 
     # ------------------------------------------------------------- Raumfeld
 
@@ -220,11 +222,14 @@ class TrackAligner:
         latency_s: float,
         duration_s: float | None,
         on_aligned=None,
+        early_unmute: bool = False,
     ) -> float | None:
         """Align; return the (re-)learned seek latency, None if not possible.
 
         `on_aligned` is awaited when alignment is finished (used to unmute),
-        so correction seeks happen while the Sonos is still muted.
+        so correction seeks happen while the Sonos is still muted.  With
+        `early_unmute` (the last alignment hit on the first try) it is awaited
+        right after the first seek instead, and the check runs while playing.
         """
         rf_url = await self._zone_control_url(rf_host, zone_udn)
         soco = self._soco(sonos_entity_id)
@@ -250,7 +255,11 @@ class TrackAligner:
             for attempt in range(MAX_ITERATIONS):
                 if not await self._timed_seek(soco, rf_phase, target_s, latency_s):
                     return None
-                await asyncio.sleep(0.3)
+                if attempt == 0 and early_unmute and on_aligned is not None:
+                    await asyncio.sleep(0.35)  # seek glitch passes while muted
+                    await on_aligned()
+                else:
+                    await asyncio.sleep(0.3)
                 so_phase = await self._phase(lambda: self._sonos_position(soco), 2.0, 1)
                 if so_phase is None:
                     return latency_s
@@ -265,6 +274,10 @@ class TrackAligner:
                     latency_s,
                     attempt + 1,
                 )
+                if attempt == 0:
+                    self.first_try_ok[sonos_entity_id] = (
+                        abs(residual) < ALIGN_TOLERANCE_S
+                    )
                 if abs(residual) < ALIGN_TOLERANCE_S:
                     return latency_s
                 if duration_s and loop.time() - rf_phase > duration_s - 4:

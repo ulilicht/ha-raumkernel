@@ -61,6 +61,8 @@ SYNC_DEBOUNCE_S = 1.0
 FAST_SYNC_S = 0.3
 # A non-HTTP source must still be there this much later to count.
 UNSUPPORTED_CONFIRM_S = 2.0
+# A zone position this far off its expected value means someone seeked.
+POSITION_JUMP_S = 3.0
 # After we start a stream on a Sonos, ignore "foreign content" detection for a
 # while (the Sonos reports intermediate states while buffering).
 FOREIGN_GRACE_S = 20.0
@@ -160,6 +162,9 @@ class SonosBridgeManager:
         self._pending_at: dict[str, float] = {}
         # anchor -> non-HTTP URI seen once (confirmed on the next sync)
         self._unsupported_seen: dict[str, str] = {}
+        # anchor -> ((uri, state), position, time) for seek detection
+        self._pos_seen: dict[str, tuple] = {}
+        self._seek_ignore: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
         self.status: dict[str, str] = {}
 
@@ -341,6 +346,8 @@ class SonosBridgeManager:
         # The update may concern any room of a zone; anchors in it must follow.
         room = self.rooms.get(room_udn)
         udns = self._zone_udns(room) if room else {room_udn}
+        for anchor_udn in {a for a in self._attached.values() if a in udns}:
+            self._check_position_jump(anchor_udn)
         for sonos, anchor_udn in list(self._attached.items()):
             if anchor_udn not in udns:
                 continue
@@ -364,6 +371,58 @@ class SonosBridgeManager:
         ):
             return FAST_SYNC_S
         return SYNC_DEBOUNCE_S
+
+    @callback
+    def zone_seeked(self, anchor_udn: str) -> None:
+        """The zone jumped to another position: re-align its Sonos."""
+        anchor = self.rooms.get(anchor_udn)
+        targets = self.attached_to(anchor_udn)
+        if anchor is None or not targets or _is_radio(anchor.upnp_class):
+            return
+        coordinator = targets[0]
+        if self._sent.get(coordinator) != (anchor.media_content_id or ""):
+            return
+        # The jump will also show up in the zone's position updates.
+        self._seek_ignore.add(anchor_udn)
+        async_call_later(
+            self.hass, 4.0, lambda _now: self._seek_ignore.discard(anchor_udn)
+        )
+
+        async def _realign() -> None:
+            await self._mute_for_align(coordinator)
+            await asyncio.sleep(0.8)  # let the zone settle at the new position
+            self._schedule_align(coordinator, anchor)
+
+        self.hass.async_create_task(_realign())
+
+    def _check_position_jump(self, anchor_udn: str) -> None:
+        """Detect seeks done elsewhere (Raumfeld app, the room's own player)."""
+        anchor = self.rooms.get(anchor_udn)
+        if anchor is None:
+            return
+        pos = anchor.media_position
+        now = dt_util.utcnow()
+        key = (anchor.media_content_id or "", anchor.state)
+        prev = self._pos_seen.get(anchor_udn)
+        self._pos_seen[anchor_udn] = (key, pos, now)
+        if (
+            prev is None
+            or pos is None
+            or prev[1] is None
+            or prev[0] != key
+            or anchor.state != MediaPlayerState.PLAYING
+            or anchor_udn in self._seek_ignore
+        ):
+            return
+        expected = prev[1] + (now - prev[2]).total_seconds()
+        if abs(pos - expected) > POSITION_JUMP_S:
+            _LOGGER.info(
+                "Sonos bridge: zone %s jumped %.0fs → %.0fs, re-aligning",
+                anchor.name,
+                expected,
+                pos,
+            )
+            self.zone_seeked(anchor_udn)
 
     @callback
     def schedule_sync(self, anchor_udn: str, delay: float = SYNC_DEBOUNCE_S) -> None:
@@ -553,6 +612,7 @@ class SonosBridgeManager:
                     self.seek_latency.get(coordinator, DEFAULT_SEEK_LATENCY_S),
                     anchor.media_duration,
                     on_aligned=lambda: self._unmute_after_align(coordinator),
+                    early_unmute=self.aligner.first_try_ok.get(coordinator, False),
                 )
                 if latency is None:
                     # No fine sync possible: fall back to a plain seek.
@@ -687,6 +747,7 @@ _ZONE_TRANSPORT = (
     | MediaPlayerEntityFeature.STOP
     | MediaPlayerEntityFeature.NEXT_TRACK
     | MediaPlayerEntityFeature.PREVIOUS_TRACK
+    | MediaPlayerEntityFeature.SEEK
 )
 _PROXY_ATTACHED = (
     MediaPlayerEntityFeature.VOLUME_SET
@@ -806,15 +867,17 @@ class SonosBridgePlayer(MediaPlayerEntity):
 
     @property
     def media_duration(self) -> int | None:
-        return None if self._anchor else self._attr("media_duration")
+        # While attached the zone's time line is the one that matters (the
+        # Sonos plays a relay URL of the same track, aligned to it).
+        return self._meta("media_duration", "media_duration")
 
     @property
     def media_position(self) -> int | None:
-        return None if self._anchor else self._attr("media_position")
+        return self._meta("media_position", "media_position")
 
     @property
     def media_position_updated_at(self):
-        return None if self._anchor else self._attr("media_position_updated_at")
+        return self._meta("media_position_updated_at", "media_position_updated_at")
 
     @property
     def media_image_url(self) -> str | None:
@@ -893,7 +956,12 @@ class SonosBridgePlayer(MediaPlayerEntity):
         await self._zone_or_sonos("async_media_previous_track", "media_previous_track")
 
     async def async_media_seek(self, position: float) -> None:
-        await self._sonos_call("media_seek", seek_position=position)
+        if (anchor := self._anchor) is not None:
+            # Seek the zone; the Sonos is re-aligned to it (muted).
+            await anchor.async_media_seek(position)
+            self._manager.zone_seeked(anchor.room_udn)
+        else:
+            await self._sonos_call("media_seek", seek_position=position)
 
     async def async_set_volume_level(self, volume: float) -> None:
         await self._sonos_call("volume_set", volume_level=volume)
