@@ -45,6 +45,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import ATTR_BRIDGE_TARGET, CONF_SONOS_ENTITIES, DOMAIN
 from .relay import StreamRelay, has_audio_path
+from .sync import DEFAULT_SEEK_LATENCY_S, TrackAligner
 
 if TYPE_CHECKING:
     from .api import RaumfeldApiClient
@@ -122,6 +123,12 @@ class SonosBridgeManager:
         self.relay = StreamRelay(hass)
         # sonos entity_id -> sync offset in seconds (negative = Sonos earlier)
         self.offsets: dict[str, float] = {}
+        # Tracks: desired Sonos-vs-Raumfeld offset (negative = Sonos earlier)
+        # and the learned latency of a Sonos seek.
+        self.track_offsets: dict[str, float] = {}
+        self.seek_latency: dict[str, float] = {}
+        self.aligner = TrackAligner(hass)
+        self._align_tasks: dict[str, asyncio.Task] = {}
         self.targets: list[str] = list(entry.options.get(CONF_SONOS_ENTITIES, []))
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.sonos_bridge.{entry.entry_id}"
@@ -154,15 +161,35 @@ class SonosBridgeManager:
         for sonos, anchor in data.get("attached", {}).items():
             if sonos in self.targets:
                 self._attached[sonos] = anchor
-        self.offsets = {
-            s: float(v) for s, v in data.get("offsets", {}).items() if s in self.targets
-        }
+        for key, target in (
+            ("offsets", self.offsets),
+            ("track_offsets", self.track_offsets),
+            ("seek_latency", self.seek_latency),
+        ):
+            target.update(
+                {s: float(v) for s, v in data.get(key, {}).items() if s in self.targets}
+            )
 
     def _save(self) -> None:
         self._store.async_delay_save(
-            lambda: {"attached": dict(self._attached), "offsets": dict(self.offsets)},
+            lambda: {
+                "attached": dict(self._attached),
+                "offsets": dict(self.offsets),
+                "track_offsets": dict(self.track_offsets),
+                "seek_latency": dict(self.seek_latency),
+            },
             1.0,
         )
+
+    @callback
+    def set_track_offset(self, sonos: str, offset_s: float) -> None:
+        """Change the track offset; re-align if a track is mirrored."""
+        self.track_offsets[sonos] = offset_s
+        self._save()
+        anchor = self.anchor_room(sonos)
+        targets = self.attached_to(anchor.room_udn) if anchor else []
+        if anchor and targets and not _is_radio(anchor.upnp_class):
+            self._schedule_align(targets[0], anchor)
 
     @callback
     def set_offset(self, sonos: str, offset_s: float) -> None:
@@ -180,6 +207,9 @@ class SonosBridgeManager:
         for cancel in self._pending.values():
             cancel()
         self._pending.clear()
+        for task in self._align_tasks.values():
+            task.cancel()
+        self._align_tasks.clear()
 
     # ------------------------------------------------------------ registries
 
@@ -261,6 +291,8 @@ class SonosBridgeManager:
         self._save()
         self._sent.pop(sonos, None)
         self._observed.pop(sonos, None)
+        if task := self._align_tasks.pop(sonos, None):
+            task.cancel()
         self.status[sonos] = STATUS_IDLE
         if sonos in self._bridge_grouped:
             self._bridge_grouped.discard(sonos)
@@ -377,6 +409,7 @@ class SonosBridgeManager:
                 else:
                     await self._call("media_play", coordinator)
                     await self._seek_to_anchor(coordinator, anchor)
+                    self._schedule_align(coordinator, anchor)
             self._set_status(targets, STATUS_MIRRORING)
         else:
             # Zone paused / stopped / standby → follow.
@@ -436,6 +469,37 @@ class SonosBridgeManager:
             return
         if not radio:
             await self._seek_to_anchor(coordinator, anchor)
+            self._schedule_align(coordinator, anchor)
+
+    @callback
+    def _schedule_align(self, coordinator: str, anchor: Any) -> None:
+        """Fine-align the Sonos to the zone by position counter (background)."""
+        if task := self._align_tasks.pop(coordinator, None):
+            task.cancel()
+        uri = anchor.media_content_id or ""
+        host = urlsplit(uri).hostname
+        if not host:
+            return
+
+        async def _run() -> None:
+            await asyncio.sleep(1.5)  # let both settle after start / seek
+            if self._sent.get(coordinator) != uri:
+                return
+            latency = await self.aligner.async_align(
+                coordinator,
+                host,
+                anchor.current_zone_udn or anchor.room_udn,
+                -self.track_offsets.get(coordinator, 0.0),
+                self.seek_latency.get(coordinator, DEFAULT_SEEK_LATENCY_S),
+                anchor.media_duration,
+            )
+            if latency is not None:
+                self.seek_latency[coordinator] = round(latency, 3)
+                self._save()
+
+        self._align_tasks[coordinator] = self.hass.async_create_background_task(
+            _run(), f"sonos_bridge_align_{coordinator}"
+        )
 
     async def _seek_to_anchor(self, sonos: str, anchor: Any) -> None:
         # Wait for the Sonos to actually start before seeking.
@@ -448,8 +512,8 @@ class SonosBridgeManager:
         updated = anchor.media_position_updated_at
         if anchor.state == MediaPlayerState.PLAYING and updated:
             position += (dt_util.utcnow() - updated).total_seconds()
-        # Negative offset = Sonos lags → seek it further ahead.
-        position -= self.offsets.get(sonos, 0.0)
+        # Rough seek (whole seconds); the aligner does the fine part.
+        position -= self.track_offsets.get(sonos, 0.0)
         duration = anchor.media_duration or 0
         if position < 2 or (duration and position > duration - 2):
             return
