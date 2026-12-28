@@ -129,6 +129,23 @@ class TrackAligner:
         coordinator = getattr(speaker, "coordinator", None) or speaker
         return getattr(coordinator, "soco", None) or getattr(entity, "soco", None)
 
+    async def async_mute(self, sonos_entity_id: str, mute: bool) -> bool | None:
+        """Mute/unmute the Sonos group; return the previous mute state."""
+        soco = self._soco(sonos_entity_id)
+        if soco is None:
+            return None
+
+        def _set() -> bool | None:
+            try:
+                group = soco.group
+                previous = bool(group.mute)
+                group.mute = mute
+            except Exception:  # pylint: disable=broad-except
+                return None
+            return previous
+
+        return await self.hass.async_add_executor_job(_set)
+
     async def _sonos_position(self, soco: Any) -> int | None:
         def _get() -> int | None:
             try:

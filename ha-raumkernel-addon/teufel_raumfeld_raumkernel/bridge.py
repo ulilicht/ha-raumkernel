@@ -129,6 +129,8 @@ class SonosBridgeManager:
         self.seek_latency: dict[str, float] = {}
         self.aligner = TrackAligner(hass)
         self._align_tasks: dict[str, asyncio.Task] = {}
+        # Sonos coordinators we muted for alignment (to restore afterwards).
+        self._muted_by_us: set[str] = set()
         self.targets: list[str] = list(entry.options.get(CONF_SONOS_ENTITIES, []))
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.sonos_bridge.{entry.entry_id}"
@@ -293,6 +295,7 @@ class SonosBridgeManager:
         self._observed.pop(sonos, None)
         if task := self._align_tasks.pop(sonos, None):
             task.cancel()
+        await self._unmute_after_align(sonos)
         self.status[sonos] = STATUS_IDLE
         if sonos in self._bridge_grouped:
             self._bridge_grouped.discard(sonos)
@@ -407,6 +410,7 @@ class SonosBridgeManager:
                     # Live streams restart at the live edge.
                     await self._start(coordinator, anchor, uri, radio)
                 else:
+                    await self._mute_for_align(coordinator)
                     await self._call("media_play", coordinator)
                     await self._seek_to_anchor(coordinator, anchor)
                     self._schedule_align(coordinator, anchor)
@@ -451,6 +455,8 @@ class SonosBridgeManager:
             play_uri = self._relayed_uri(coordinator, uri) or uri
         else:
             play_uri = self._track_uri(uri) or uri
+            # Silent until aligned: start + correction seeks are audible.
+            await self._mute_for_align(coordinator)
         sonos_uri = _sonos_uri(play_uri, radio)
         _LOGGER.info("Sonos bridge: %s ← %s (%s)", coordinator, sonos_uri, anchor.name)
         self._sent[coordinator] = uri
@@ -466,10 +472,24 @@ class SonosBridgeManager:
             # Keep _sent: the same URI is not retried on every zone update
             # (only on the next track/station change or play press).
             self._set_status([coordinator], STATUS_ERROR)
+            await self._unmute_after_align(coordinator)
             return
         if not radio:
             await self._seek_to_anchor(coordinator, anchor)
             self._schedule_align(coordinator, anchor)
+
+    async def _mute_for_align(self, coordinator: str) -> None:
+        """Mute the Sonos, remembering whether the user had it muted."""
+        if coordinator in self._muted_by_us:
+            return
+        previous = await self.aligner.async_mute(coordinator, True)
+        if previous is False:
+            self._muted_by_us.add(coordinator)
+
+    async def _unmute_after_align(self, coordinator: str) -> None:
+        if coordinator in self._muted_by_us:
+            self._muted_by_us.discard(coordinator)
+            await self.aligner.async_mute(coordinator, False)
 
     @callback
     def _schedule_align(self, coordinator: str, anchor: Any) -> None:
@@ -479,23 +499,36 @@ class SonosBridgeManager:
         uri = anchor.media_content_id or ""
         host = urlsplit(uri).hostname
         if not host:
+            self.hass.async_create_task(self._unmute_after_align(coordinator))
             return
 
         async def _run() -> None:
-            await asyncio.sleep(1.5)  # let both settle after start / seek
-            if self._sent.get(coordinator) != uri:
-                return
-            latency = await self.aligner.async_align(
-                coordinator,
-                host,
-                anchor.current_zone_udn or anchor.room_udn,
-                -self.track_offsets.get(coordinator, 0.0),
-                self.seek_latency.get(coordinator, DEFAULT_SEEK_LATENCY_S),
-                anchor.media_duration,
-            )
-            if latency is not None:
-                self.seek_latency[coordinator] = round(latency, 3)
-                self._save()
+            try:
+                await asyncio.sleep(1.5)  # let both settle after start / seek
+                if self._sent.get(coordinator) != uri:
+                    return
+                latency = await self.aligner.async_align(
+                    coordinator,
+                    host,
+                    anchor.current_zone_udn or anchor.room_udn,
+                    -self.track_offsets.get(coordinator, 0.0),
+                    self.seek_latency.get(coordinator, DEFAULT_SEEK_LATENCY_S),
+                    anchor.media_duration,
+                )
+                if latency is not None:
+                    self.seek_latency[coordinator] = round(latency, 3)
+                    self._save()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # pylint: disable=broad-except
+                # Fine sync is best effort; playback goes on unaligned.
+                _LOGGER.warning("Sonos bridge: fine sync failed: %s", err)
+            finally:
+                # Give the sound back, unless a newer alignment took over
+                # (it keeps the Sonos muted until it is done itself).
+                if self._align_tasks.get(coordinator) is asyncio.current_task():
+                    self._align_tasks.pop(coordinator, None)
+                    await self._unmute_after_align(coordinator)
 
         self._align_tasks[coordinator] = self.hass.async_create_background_task(
             _run(), f"sonos_bridge_align_{coordinator}"
