@@ -213,6 +213,10 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
         source_icon = self._SOURCE_ICONS.get(current_source)
         if not self._attr_media_image_url and source_icon:
             self._attr_icon = source_icon
+            if not self._attr_media_title and self._bridge:
+                self._attr_media_title = self._bridge.zone_receiver(
+                    self._attr_media_content_id or ""
+                )
             if not self._attr_media_title:
                 self._attr_media_title = self._SOURCE_RAW_TO_DISPLAY.get(
                     current_source, current_source
@@ -283,7 +287,11 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
         if not _is_broadcast:
             features |= MediaPlayerEntityFeature.SEEK
 
-        if self._source_switching_supported or self._line_in_supported:
+        if (
+            self._source_switching_supported
+            or self._line_in_supported
+            or self._receivers
+        ):
             features |= MediaPlayerEntityFeature.SELECT_SOURCE
 
         if now_playing.get("canPlayNext"):
@@ -366,13 +374,24 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
         """Return the list of available input sources."""
         if getattr(self, "_source_switching_supported", False):
             # Hardcoded superset of sources. Add-on handles support checks.
-            return ["Streaming", "Line-in", "Optical", "TV"]
+            return ["Streaming", "Line-in", "Optical", "TV", *self._receivers]
         if getattr(self, "_line_in_supported", False):
-            return ["Line-in"]
-        return None
+            return ["Line-in", *self._receivers]
+        return self._receivers or None
+
+    @property
+    def _receivers(self) -> list[str]:
+        """Names of the network line-ins."""
+        return list(self._bridge.receivers) if self._bridge else []
 
     async def async_select_source(self, source: str) -> None:
         """Select input source."""
+        if source in self._receivers:
+            try:
+                await self._bridge.async_play_receiver(self._udn, source)
+            except (RaumfeldCommandError, ConnectionError) as err:
+                raise HomeAssistantError(f"Failed to play {source}: {err}") from err
+            return
         if getattr(self, "_source_switching_supported", False):
             source = self._SOURCE_DISPLAY_TO_RAW.get(source, source)
         await self._client.select_source(self._udn, source)
@@ -601,6 +620,8 @@ class RaumfeldMediaPlayer(MediaPlayerEntity):
         """Remove this player from any group."""
         _LOGGER.info("Unjoining %s (%s)", self.name, self._udn)
         try:
+            if self._bridge and await self._bridge.async_drop_room(self):
+                return
             await self._client.leave_group(self._udn)
         except (RaumfeldCommandError, ConnectionError) as err:
             raise HomeAssistantError(f"Failed to leave group: {err}") from err

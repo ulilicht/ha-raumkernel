@@ -31,6 +31,17 @@ class _RepeatMode(StrEnum):
     ALL = "all"
 
 
+class _MediaType(StrEnum):
+    """Stub for homeassistant.components.media_player.const.MediaType."""
+
+    URL = "url"
+    PLAYLIST = "playlist"
+    ALBUM = "album"
+    ARTIST = "artist"
+    TRACK = "track"
+    MUSIC = "music"
+
+
 def _install_ha_stubs() -> tuple[types.ModuleType, AsyncMock]:
     """Install minimal Home Assistant module stubs for local unittest runs."""
     mock_resolve = AsyncMock()
@@ -84,14 +95,7 @@ def _install_ha_stubs() -> tuple[types.ModuleType, AsyncMock]:
         CHANNEL="channel",
         MUSIC="music",
     )
-    media_player_const.MediaType = SimpleNamespace(
-        URL="url",
-        PLAYLIST="playlist",
-        ALBUM="album",
-        ARTIST="artist",
-        TRACK="track",
-        MUSIC="music",
-    )
+    media_player_const.MediaType = _MediaType
 
     config_entries = types.ModuleType("homeassistant.config_entries")
     config_entries.ConfigEntry = object
@@ -105,6 +109,7 @@ def _install_ha_stubs() -> tuple[types.ModuleType, AsyncMock]:
         SWITCH="switch",
         SENSOR="sensor",
         BUTTON="button",
+        NUMBER="number",
         BINARY_SENSOR="binary_sensor",
     )
 
@@ -137,6 +142,15 @@ def _install_ha_stubs() -> tuple[types.ModuleType, AsyncMock]:
     aiohttp.ClientSession = object
     aiohttp.ClientWebSocketResponse = object
     aiohttp.WSMsgType = SimpleNamespace(TEXT="text", ERROR="error")
+    aiohttp.web = SimpleNamespace(HTTPNotFound=Exception)
+
+    # The Sonos bridge has its own tests; here it only has to be importable.
+    package = "custom_components.teufel_raumfeld_raumkernel"
+    bridge = types.ModuleType(f"{package}.bridge")
+    bridge.SonosBridgeManager = object
+    bridge.SonosBridgePlayer = object
+    relay = types.ModuleType(f"{package}.relay")
+    relay.RelayView = object
 
     components.media_source = media_source
     ha.components = components
@@ -158,6 +172,8 @@ def _install_ha_stubs() -> tuple[types.ModuleType, AsyncMock]:
         "homeassistant.loader": loader,
         "voluptuous": voluptuous,
         "aiohttp": aiohttp,
+        bridge.__name__: bridge,
+        relay.__name__: relay,
     }
     sys.modules.update(modules)
     return media_player_const, mock_resolve

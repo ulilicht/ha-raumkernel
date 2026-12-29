@@ -20,11 +20,14 @@ the Raumfeld MediaServer serves them as ``/redirect?uri=…`` with chunked
 encoding and no usable range support, which Sonos rejects ("UPnP error 714
 Illegal MIME-Type").  The relay offers them under a path with a file
 extension, with Content-Length and byte-range support (needed for seeking).
+
+Line-in of a Raumfeld device is relayed from a shared buffer, see line_in.py.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import secrets
@@ -32,11 +35,20 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
 from aiohttp import ClientError, ClientTimeout, web
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN
+from .line_in import (
+    BITRATE,
+    MIN_LAG_S,
+    ZONE_LAG_S,
+    Cursor,
+    LineInHub,
+    frame_sync,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +87,8 @@ class RelaySession:
     upstream: str
     offset_s: float
     track: bool = False
+    line_in: LineInHub | None = None
+    title: str = "Line-in"
     stats: dict = field(default_factory=dict)
 
 
@@ -84,15 +98,85 @@ class StreamRelay:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.sessions: dict[str, RelaySession] = {}
+        # Line-in URL -> token of the Raumfeld zone's stream.  Kept across
+        # restarts (saved by the bridge), so a zone's URL stays valid.
+        self.zone_tokens: dict[str, str] = {}
+        self._hubs: dict[str, LineInHub] = {}
+        # Line-in token -> its latest listeners, newest last
+        self.cursors: dict[str, list[Cursor]] = {}
 
     def create(self, upstream: str, offset_s: float = 0.0, track: bool = False) -> str:
         """Register a stream (or track), return its relay path."""
+        ext = (audio_extension(upstream) if track else None) or "mp3"
+        return self._add(RelaySession(upstream, offset_s, track), ext)
+
+    def _add(self, relay: RelaySession, ext: str = "mp3") -> str:
         token = secrets.token_urlsafe(12)
-        self.sessions[token] = RelaySession(upstream, offset_s, track)
+        self.sessions[token] = relay
         while len(self.sessions) > MAX_SESSIONS:
             self.sessions.pop(next(iter(self.sessions)))
-        ext = (audio_extension(upstream) if track else None) or "mp3"
         return f"{RELAY_PATH}/{token}.{ext}"
+
+    # --------------------------------------------------------------- line-in
+
+    def line_in_hub(self, upstream: str) -> LineInHub:
+        """Return the (running) shared buffer of a line-in."""
+        hub = self._hubs.setdefault(upstream, LineInHub(upstream))
+        hub.start(get_ffmpeg_manager(self.hass).binary)
+        return hub
+
+    def create_line_in(self, upstream: str, offset_s: float) -> str:
+        """Relay path for a Sonos, `offset_s` relative to the Raumfeld zone."""
+        return self._add(
+            RelaySession(upstream, offset_s, line_in=self.line_in_hub(upstream))
+        )
+
+    def zone_line_in(self, upstream: str) -> str:
+        """Relay path of a line-in for Raumfeld zones."""
+        # "line-in" in the URL: the add-on derives the shown source from it.
+        token = self.zone_tokens.setdefault(
+            upstream, f"line-in-{secrets.token_hex(12)}"
+        )
+        return f"{RELAY_PATH}/{token}.mp3"
+
+    def line_in_of(self, uri: str) -> str | None:
+        """Line-in URL behind a zone's relay URL (None for other URIs)."""
+        if f"{RELAY_PATH}/line-in-" not in uri:
+            return None
+        token = uri.rsplit("/", 1)[-1].split(".", 1)[0]
+        for upstream, known in self.zone_tokens.items():
+            if known == token:
+                return upstream
+        return None
+
+    def get_session(self, token: str) -> RelaySession | None:
+        """Look up the session of a URL's last path segment."""
+        key = token.split(".", 1)[0]
+        if key in self.sessions:
+            return self.sessions[key]
+        for upstream, known in self.zone_tokens.items():
+            if known == key:
+                return RelaySession(upstream, 0.0, line_in=self.line_in_hub(upstream))
+        return None
+
+    def cursor(self, uri: str, before: float | None = None) -> Cursor | None:
+        """Latest listener of a line-in URL (that started before a loop time).
+
+        Rooms that join a zone later connect too, but the zone counts its
+        position from the first connection on.
+        """
+        token = uri.rsplit("/", 1)[-1].split(".", 1)[0]
+        for cursor in reversed(self.cursors.get(token, [])):
+            if cursor.started_at is not None and (
+                before is None or cursor.started_at <= before
+            ):
+                return cursor
+        return None
+
+    def stop(self) -> None:
+        """Stop all line-in conversions."""
+        for hub in self._hubs.values():
+            hub.stop()
 
     async def _resolve(self, url: str):
         """Open the upstream, following playlist files (TuneIn Tune.ashx, pls, m3u)."""
@@ -119,11 +203,13 @@ class StreamRelay:
         raise ClientError("too many playlist redirects")
 
     async def handle(self, request: web.Request, token: str) -> web.StreamResponse:
-        relay = self.sessions.get(token.split(".", 1)[0])
+        relay = self.get_session(token)
         if relay is None:
             raise web.HTTPNotFound
         if relay.track:
             return await self._handle_track(request, relay)
+        if relay.line_in:
+            return await self._handle_line_in(request, relay, token.split(".", 1)[0])
 
         try:
             upstream = await self._resolve(relay.upstream)
@@ -171,7 +257,7 @@ class StreamRelay:
             if relay.offset_s < 0:
                 want = -relay.offset_s + (loop.time() - t0)
                 dropped = max(0.0, min(want, burst_s - MIN_KEEP_S))
-                cut = _frame_sync(buf, int(dropped * bps))
+                cut = frame_sync(buf, int(dropped * bps))
                 del buf[:cut]
                 dropped = cut / bps
                 if dropped + 0.05 < want:
@@ -219,6 +305,41 @@ class StreamRelay:
             pass
         finally:
             upstream.release()
+        return response
+
+    async def _handle_line_in(
+        self, request: web.Request, relay: RelaySession, token: str
+    ) -> web.StreamResponse:
+        """Serve a line-in from its shared buffer."""
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "audio/mpeg",
+                "Cache-Control": "no-cache",
+                "icy-br": str(BITRATE),
+                "icy-name": relay.title,
+            }
+        )
+        await response.prepare(request)
+        if request.method == "HEAD":
+            return response
+        lag = max(MIN_LAG_S, ZONE_LAG_S + relay.offset_s)
+        _LOGGER.info(
+            "Line-in %s: %s starts %.1fs behind live",
+            relay.upstream,
+            request.remote,
+            lag,
+        )
+        cursor = Cursor()
+        cursors = self.cursors.pop(token, [])
+        self.cursors[token] = [*cursors[-7:], cursor]
+        while len(self.cursors) > 2 * MAX_SESSIONS:
+            self.cursors.pop(next(iter(self.cursors)))
+        try:
+            async with contextlib.aclosing(relay.line_in.listen(lag, cursor)) as audio:
+                async for chunk in audio:
+                    await response.write(chunk)
+        except ConnectionError:
+            pass  # The player hung up (stop / other source).
         return response
 
     async def _handle_track(
@@ -286,15 +407,6 @@ class StreamRelay:
         finally:
             upstream.release()
         return response
-
-
-def _frame_sync(buf: bytearray, pos: int) -> int:
-    """Move `pos` forward to the next MP3/ADTS frame sync (0xFFE / 0xFFF)."""
-    end = min(len(buf) - 1, pos + 8192)
-    for i in range(pos, end):
-        if buf[i] == 0xFF and buf[i + 1] & 0xE0 == 0xE0:
-            return i
-    return pos
 
 
 class RelayView(HomeAssistantView):

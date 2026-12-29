@@ -16,7 +16,7 @@ the Sonos speaker:
 
 Sync between Raumfeld and Sonos is approximate (two independent streams with
 different buffers).  Only sources with a plain HTTP URL (TuneIn/radio, the
-Raumfeld library, URLs) can be mirrored; Spotify Connect and Line-in cannot.
+Raumfeld library, URLs, line-in) can be mirrored; Spotify Connect cannot.
 """
 
 from __future__ import annotations
@@ -43,8 +43,9 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import ATTR_BRIDGE_TARGET, CONF_SONOS_ENTITIES, DOMAIN
+from .const import ATTR_BRIDGE_TARGET, CONF_LINE_INS, CONF_SONOS_ENTITIES, DOMAIN
 from .handover import ShareHandover
+from .line_in import ZONE_LAG_S, parse_receiver
 from .relay import StreamRelay, has_audio_path
 from .sync import DEFAULT_SEEK_LATENCY_S, TrackAligner
 
@@ -68,6 +69,22 @@ POSITION_JUMP_S = 3.0
 # while (the Sonos reports intermediate states while buffering).
 FOREIGN_GRACE_S = 20.0
 
+# How long to wait for a line-in to fill its buffer.
+LINE_IN_FILL_TIMEOUT_S = 12.0
+# The Sonos needs longer than Raumfeld to start a stream: how much closer to live
+# it starts at first.  The rest (it differs from start to start) is measured.
+LINE_IN_START_S = -1.4
+# A zone that is back on its plain line-in this soon after we switched it to the
+# buffered one does not accept that: mirror it without delaying the zone.
+LINE_IN_SWITCH_GRACE_S = 20.0
+# When to measure how far the Sonos is off after it was started, then regularly
+# (the clocks of the two systems differ a little).
+LINE_IN_MEASURE_AT_S = (3.0, 20.0, 60.0)
+LINE_IN_MEASURE_EVERY_S = 300.0
+# Smaller errors are not worth a (barely audible) jump, larger ones not credible.
+LINE_IN_TOLERANCE_S = 0.08
+LINE_IN_MAX_ERROR_S = 3.0
+
 STATUS_IDLE = "idle"
 STATUS_MIRRORING = "mirroring"
 STATUS_UNSUPPORTED = "unsupported_source"
@@ -76,6 +93,16 @@ STATUS_ERROR = "error"
 
 def _is_radio(upnp_class: str | None) -> bool:
     return "audiobroadcast" in (upnp_class or "").lower()
+
+
+def _is_line_in(upnp_class: str | None) -> bool:
+    """Line-in of a Raumfeld device (a subclass of audioBroadcast)."""
+    return "audiobroadcast.linein" in (upnp_class or "").lower()
+
+
+def _is_line_in_url(uri: str) -> bool:
+    """Stream address of a line-in (Raumfeld device or a compatible receiver)."""
+    return uri.startswith("http://") and uri.endswith(":8888/stream.flac")
 
 
 def _uri_core(uri: str) -> str:
@@ -130,8 +157,20 @@ class SonosBridgeManager:
         self.relay = StreamRelay(hass)
         # sonos entity_id -> sync offset in seconds (negative = Sonos earlier)
         self.offsets: dict[str, float] = {}
+        # Line-ins are synced by measuring; this is what the user adds to it.
+        self.line_in_offsets: dict[str, float] = {}
+        # sonos entity_id -> start value (see LINE_IN_START_S) that fitted last
+        self._line_in_start: dict[str, float] = {}
+        # sonos entity_id -> callback: there is a new measurement
+        self.line_in_listeners: dict[str, Callable[[], None]] = {}
         # Tracks: desired Sonos-vs-Raumfeld offset (negative = Sonos earlier)
         # and the learned latency of a Sonos seek.
+        # anchor UDN -> time its zone was switched to the buffered line-in
+        self._line_in_switched: dict[str, float] = {}
+        # sonos entity_id -> (line-in URL, relay path) it plays without a zone
+        self._own_line_in: dict[str, tuple[str, str]] = {}
+        # line-in URL -> title, to find it again in the Raumfeld library
+        self._line_in_titles: dict[str, str] = {}
         self.track_offsets: dict[str, float] = {}
         self.seek_latency: dict[str, float] = {}
         self.aligner = TrackAligner(hass)
@@ -140,6 +179,15 @@ class SonosBridgeManager:
         # Sonos coordinators we muted for alignment (to restore afterwards).
         self._muted_by_us: set[str] = set()
         self.targets: list[str] = list(entry.options.get(CONF_SONOS_ENTITIES, []))
+        # Selectable network line-ins: name -> stream URL
+        self.receivers: dict[str, str] = dict(
+            parse_receiver(line) for line in entry.options.get(CONF_LINE_INS, [])
+        )
+        # sonos entity_id -> relay path of the line-in it was started with
+        self._line_in_paths: dict[str, str] = {}
+        self._measure_tasks: dict[str, asyncio.Task] = {}
+        # Latest measurements of how far a Sonos is ahead of its zone
+        self.line_in_measured: list[dict[str, Any]] = []
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.sonos_bridge.{entry.entry_id}"
         )
@@ -179,22 +227,32 @@ class SonosBridgeManager:
                 self._attached[sonos] = anchor
         for key, target in (
             ("offsets", self.offsets),
+            ("line_in_trim", self.line_in_offsets),
+            ("line_in_start", self._line_in_start),
             ("track_offsets", self.track_offsets),
             ("seek_latency", self.seek_latency),
         ):
             target.update(
                 {s: float(v) for s, v in data.get(key, {}).items() if s in self.targets}
             )
+        self.line_in_measured = data.get("line_in_measured", [])
         self.handover.rf_host = data.get("rf_host")
+        self.relay.zone_tokens.update(data.get("line_in_tokens", {}))
+        self._line_in_titles.update(data.get("line_in_titles", {}))
 
     def _save(self) -> None:
         self._store.async_delay_save(
             lambda: {
                 "attached": dict(self._attached),
                 "offsets": dict(self.offsets),
+                "line_in_trim": dict(self.line_in_offsets),
+                "line_in_start": dict(self._line_in_start),
+                "line_in_measured": list(self.line_in_measured),
                 "track_offsets": dict(self.track_offsets),
                 "seek_latency": dict(self.seek_latency),
                 "rf_host": self.handover.rf_host,
+                "line_in_tokens": dict(self.relay.zone_tokens),
+                "line_in_titles": dict(self._line_in_titles),
             },
             1.0,
         )
@@ -221,6 +279,17 @@ class SonosBridgeManager:
             self.schedule_sync(anchor, delay=0.5)
 
     @callback
+    def set_line_in_offset(self, sonos: str, offset_s: float) -> None:
+        """Change the line-in offset; takes effect in the running stream."""
+        change = offset_s - self.line_in_offsets.get(sonos, 0.0)
+        self.line_in_offsets[sonos] = offset_s
+        self._save()
+        if sonos in self._measure_tasks and (
+            cursor := self.relay.cursor(self._line_in_paths[sonos])
+        ):
+            cursor.move_s -= change
+
+    @callback
     def async_unload(self) -> None:
         for cancel in self._pending.values():
             cancel()
@@ -228,6 +297,10 @@ class SonosBridgeManager:
         for task in self._align_tasks.values():
             task.cancel()
         self._align_tasks.clear()
+        for task in self._measure_tasks.values():
+            task.cancel()
+        self._measure_tasks.clear()
+        self.relay.stop()
 
     # ------------------------------------------------------------ registries
 
@@ -311,6 +384,13 @@ class SonosBridgeManager:
         """
         if sonos not in self.targets:
             return False
+        if upstream := self._playing_line_in(sonos):
+            try:
+                await self._load_buffered(room.room_udn, upstream)
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning("Sonos bridge: cannot share line-in: %s", err)
+                return False
+            return True
         hosts = []
         for player in self.rooms.values():
             for url in (player.media_content_id, player.media_image_url):
@@ -326,7 +406,41 @@ class SonosBridgeManager:
             self._save()
         return done
 
-    async def async_detach(self, sonos: str, stop: bool = True) -> None:
+    async def async_drop_room(self, room: Any) -> bool:
+        """Take a Raumfeld room the Sonos follow out of the group.
+
+        Other rooms of the zone take its place.  Without any, the Sonos go on
+        alone and the room stops; returns True then (nothing left to do).
+        """
+        udn = room.room_udn
+        targets = self.attached_to(udn)
+        if not targets:
+            return False
+        others = [u for u in self._zone_udns(room) if u != udn and u in self.rooms]
+        if others:
+            for sonos in targets:
+                self._attached[sonos] = others[0]
+            self._anchor_seen.pop(udn, None)
+            self._save()
+            self._refresh_entities(others[0])
+            self.schedule_sync(others[0])
+            return False
+        coordinator, *followers = targets
+        upstream = self._line_in_source(room)
+        path = self._line_in_paths.get(coordinator)
+        for sonos in targets:
+            await self.async_detach(sonos, stop=False, restore=False)
+        if upstream and path:
+            # Its stream does not depend on the zone and simply goes on.
+            self._own_line_in[coordinator] = (upstream, path)
+        if followers:
+            await self._call("join", coordinator, group_members=followers)
+        await self.client.stop(udn)
+        return True
+
+    async def async_detach(
+        self, sonos: str, stop: bool = True, restore: bool = True
+    ) -> None:
         anchor = self._attached.pop(sonos, None)
         if anchor is None:
             return
@@ -335,6 +449,8 @@ class SonosBridgeManager:
         self._sent.pop(sonos, None)
         self._observed.pop(sonos, None)
         if task := self._align_tasks.pop(sonos, None):
+            task.cancel()
+        if task := self._measure_tasks.pop(sonos, None):
             task.cancel()
         await self._unmute_after_align(sonos)
         self.status[sonos] = STATUS_IDLE
@@ -349,6 +465,8 @@ class SonosBridgeManager:
             self._sent.pop(remaining[0], None)
             self._anchor_seen.pop(anchor, None)
             self.schedule_sync(anchor)
+        elif restore:
+            self.hass.async_create_task(self._restore_line_in(anchor))
         self._refresh_entities(anchor)
         proxy = self.proxies.get(sonos)
         if proxy and proxy.hass:
@@ -505,7 +623,7 @@ class SonosBridgeManager:
         if state == MediaPlayerState.PLAYING:
             if not uri.startswith(("http://", "https://")):
                 # Track changes pass through empty / container URIs: only an
-                # unsupported source that persists counts (Spotify, Line-in).
+                # unsupported source that persists counts (Spotify Connect).
                 if self._unsupported_seen.get(anchor_udn) != uri:
                     self._unsupported_seen[anchor_udn] = uri
                     if prev:
@@ -516,7 +634,7 @@ class SonosBridgeManager:
                     return
                 _LOGGER.info(
                     "Sonos bridge: zone of %s plays %r which cannot be mirrored "
-                    "(no HTTP stream, e.g. Spotify Connect / Line-in)",
+                    "(no HTTP stream, e.g. Spotify Connect)",
                     anchor.name,
                     uri[:80],
                 )
@@ -527,6 +645,8 @@ class SonosBridgeManager:
                 return
 
             self._unsupported_seen.pop(anchor_udn, None)
+            if self._line_in_source(anchor) and await self._buffer_line_in(anchor):
+                return
             if self._sent.get(coordinator) != uri:
                 # New track / station (or freshly attached).
                 await self._start(coordinator, anchor, uri, radio)
@@ -564,6 +684,145 @@ class SonosBridgeManager:
             return None
         return base.rstrip("/") + self.relay.create(uri, offset)
 
+    # --------------------------------------------------------------- line-in
+
+    def _line_in_source(self, anchor: Any) -> str | None:
+        """Device URL of the line-in the zone plays (plain or buffered)."""
+        uri = anchor.media_content_id or ""
+        if _is_line_in_url(uri) or (
+            _is_line_in(anchor.upnp_class) and uri.startswith("http://")
+        ):
+            return uri
+        return self.relay.line_in_of(uri)
+
+    def _internal_url(self, path: str) -> str | None:
+        try:
+            base = get_url(
+                self.hass, allow_external=False, allow_cloud=False, allow_ip=True
+            )
+        except NoURLAvailableError:
+            _LOGGER.warning("Sonos bridge: no internal HA URL, cannot mirror line-in")
+            return None
+        return base.rstrip("/") + path
+
+    async def async_play_line_in(self, sonos: str, upstream: str) -> None:
+        """Play a line-in on a Sonos that is not in a Raumfeld zone."""
+        # Nothing to be in sync with: as close to live as possible.
+        path = self.relay.create_line_in(upstream, -ZONE_LAG_S)
+        url = self._internal_url(path)
+        if url is None or not await self._call(
+            "play_media",
+            sonos,
+            media_content_id=_sonos_uri(url, radio=True),
+            media_content_type="music",
+        ):
+            raise HomeAssistantError(f"Cannot play line-in {upstream} on {sonos}")
+        self._own_line_in[sonos] = (upstream, path)
+
+    async def async_play_receiver(self, room_udn: str, name: str) -> None:
+        """Play a network line-in in a Raumfeld zone (from the shared buffer)."""
+        await self._load_buffered(room_udn, self.receivers[name])
+
+    async def _load_buffered(self, room_udn: str, upstream: str) -> None:
+        """Load a line-in's shared buffer into a zone, once it is filled.
+
+        A zone that has to wait for its first audio starts with another delay
+        than one that gets it at once, and the sync offset would not fit.
+        """
+        url = self._internal_url(self.relay.zone_line_in(upstream))
+        if url is None:
+            raise HomeAssistantError("Home Assistant has no internal URL")
+        hub = self.relay.line_in_hub(upstream)
+        deadline = self.hass.loop.time() + LINE_IN_FILL_TIMEOUT_S
+        while hub.buffered_s < ZONE_LAG_S:
+            if self.hass.loop.time() > deadline:
+                raise HomeAssistantError(f"No audio from {upstream}")
+            await asyncio.sleep(0.1)
+        await self.client.load_uri(room_udn, url)
+
+    def receiver_name(self, upstream: str | None) -> str | None:
+        """Name of a network line-in, None if `upstream` is not one."""
+        for name, url in self.receivers.items():
+            if url == upstream:
+                return name
+        return None
+
+    def zone_receiver(self, uri: str) -> str | None:
+        """Name of the network line-in a zone plays."""
+        return self.receiver_name(self.relay.line_in_of(uri) or uri)
+
+    def sonos_receiver(self, sonos: str) -> str | None:
+        """Name of the network line-in a Sonos plays on its own."""
+        return self.receiver_name(self._playing_line_in(sonos))
+
+    def _playing_line_in(self, sonos: str) -> str | None:
+        """Line-in URL a Sonos plays on its own right now."""
+        upstream, path = self._own_line_in.get(sonos, (None, ""))
+        st = self.hass.states.get(sonos)
+        if (
+            upstream
+            and st
+            and st.state == MediaPlayerState.PLAYING
+            and path in (st.attributes.get("media_content_id") or "")
+        ):
+            return upstream
+        return None
+
+    async def _buffer_line_in(self, anchor: Any) -> bool:
+        """Move a zone from its plain line-in to the buffered copy.
+
+        Returns True if the zone is (about to be) switched, i.e. the Sonos must
+        not be started yet.
+        """
+        uri = anchor.media_content_id or ""
+        udn = anchor.room_udn
+        if self.relay.line_in_of(uri):
+            return False
+        now = self.hass.loop.time()
+        switched = self._line_in_switched.get(udn)
+        if switched is not None and now - switched < LINE_IN_SWITCH_GRACE_S:
+            return False
+        url = self._internal_url(self.relay.zone_line_in(uri))
+        if url is None:
+            return False
+        # The zone keeps playing the plain line-in until the buffer is filled.
+        hub = self.relay.line_in_hub(uri)
+        missing = ZONE_LAG_S - hub.buffered_s
+        if missing > 0:
+            self.schedule_sync(udn, delay=max(0.3, missing))
+            return True
+        self._line_in_switched[udn] = now
+        self._line_in_titles[uri] = anchor.media_title or ""
+        self._save()
+        _LOGGER.info("Sonos bridge: %s → buffered line-in %s", anchor.name, uri)
+        try:
+            await self.client.load_uri(udn, url)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("Sonos bridge: cannot buffer line-in: %s", err)
+            return False
+        # Normally the zone's update gets here first.
+        self.schedule_sync(udn, delay=3.0)
+        return True
+
+    async def _restore_line_in(self, anchor_udn: str) -> None:
+        """Put a zone back on its plain line-in once no Sonos follows it."""
+        anchor = self.rooms.get(anchor_udn)
+        if anchor is None or anchor.state != MediaPlayerState.PLAYING:
+            return
+        upstream = self.relay.line_in_of(anchor.media_content_id or "")
+        if upstream is None:
+            return
+        self._line_in_switched.pop(anchor_udn, None)
+        title = self._line_in_titles.get(upstream)
+        # Other receivers are not in the library: the zone keeps the buffered copy.
+        try:
+            for item in await self.client.browse("0/Line In"):
+                if title and item.get("title") == title:
+                    await self.client.load_single(anchor_udn, item["id"])
+                    return
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("Sonos bridge: cannot restore line-in: %s", err)
+
     def _track_uri(self, uri: str) -> str | None:
         """Relay URL for tracks whose URL Sonos would reject (no file extension)."""
         if has_audio_path(uri):
@@ -579,7 +838,17 @@ class SonosBridgeManager:
     async def _start(
         self, coordinator: str, anchor: Any, uri: str, radio: bool
     ) -> None:
-        if radio:
+        if line_in := self._line_in_source(anchor):
+            offset = self._line_in_start.get(
+                coordinator, LINE_IN_START_S
+            ) + self.line_in_offsets.get(coordinator, 0.0)
+            if not self.relay.line_in_of(uri):
+                # The zone plays its direct line-in: get as close as possible.
+                offset = -ZONE_LAG_S
+            path = self.relay.create_line_in(line_in, offset)
+            play_uri = self._internal_url(path) or uri
+            self._line_in_paths[coordinator] = path
+        elif radio:
             play_uri = self._relayed_uri(coordinator, uri) or uri
         else:
             play_uri = self._track_uri(uri) or uri
@@ -604,6 +873,86 @@ class SonosBridgeManager:
             return
         if not radio:
             self._schedule_align(coordinator, anchor)
+        elif line_in and self.relay.line_in_of(uri):
+            self._schedule_measure(coordinator, anchor, line_in)
+
+    @callback
+    def _schedule_measure(self, coordinator: str, anchor: Any, line_in: str) -> None:
+        """Keep a started line-in in sync with the zone (background)."""
+        if task := self._measure_tasks.pop(coordinator, None):
+            task.cancel()
+        uri = anchor.media_content_id
+        path = self._line_in_paths[coordinator]
+
+        async def _run() -> None:
+            waited = 0.0
+            first = True
+            while self._sent.get(coordinator) == uri:
+                at = next(
+                    (t for t in LINE_IN_MEASURE_AT_S if t > waited),
+                    waited + LINE_IN_MEASURE_EVERY_S,
+                )
+                await asyncio.sleep(at - waited)
+                waited = at
+                try:
+                    ahead = await self._measure_line_in(coordinator, anchor, uri, path)
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Sonos bridge: measuring line-in failed")
+                    continue
+                if ahead is None:
+                    continue
+                # Negative offset = Sonos earlier, i.e. ahead of the zone.
+                error = ahead + self.line_in_offsets.get(coordinator, 0.0)
+                fix = LINE_IN_TOLERANCE_S < abs(error) < LINE_IN_MAX_ERROR_S
+                if fix and (cursor := self.relay.cursor(path)):
+                    cursor.move_s -= error
+                    if first:
+                        self._line_in_start[coordinator] = round(
+                            self._line_in_start.get(coordinator, LINE_IN_START_S)
+                            + error,
+                            2,
+                        )
+                first = False
+                self.line_in_measured.append(
+                    {
+                        "time": dt_util.now().isoformat(timespec="seconds"),
+                        "line_in": line_in,
+                        "after_s": at,
+                        "sonos_ahead_s": round(ahead, 2),
+                        "corrected": fix,
+                    }
+                )
+                del self.line_in_measured[:-30]
+                self._save()
+                if listener := self.line_in_listeners.get(coordinator):
+                    listener()
+
+        self._measure_tasks[coordinator] = self.hass.async_create_background_task(
+            _run(), f"sonos_bridge_measure_{coordinator}"
+        )
+
+    async def _measure_line_in(
+        self, coordinator: str, anchor: Any, zone_uri: str, path: str
+    ) -> float | None:
+        """Seconds the Sonos is ahead of the zone, None if unknown.
+
+        Both play from the same buffer: what a player is at is the buffer
+        position it started from plus the time it has been playing.
+        """
+        host = self.handover.rf_host
+        if not host:
+            return None
+        phases = await self.aligner.async_stream_phases(
+            coordinator, host, anchor.current_zone_udn or anchor.room_udn
+        )
+        if phases is None:
+            return None
+        zone_phase, sonos_phase = phases
+        zone = self.relay.cursor(zone_uri, before=zone_phase + 0.5)
+        sonos = self.relay.cursor(path)
+        if zone is None or sonos is None:
+            return None
+        return (sonos.origin_s - sonos_phase) - (zone.origin_s - zone_phase)
 
     async def _mute_for_align(self, coordinator: str) -> None:
         """Mute the Sonos, remembering whether the user had it muted."""
@@ -855,11 +1204,19 @@ class SonosBridgePlayer(MediaPlayerEntity):
     def supported_features(self) -> MediaPlayerEntityFeature:
         if (anchor := self._anchor) is not None:
             zone = MediaPlayerEntityFeature(anchor.supported_features or 0)
-            return (zone & _ZONE_TRANSPORT) | _PROXY_ATTACHED
+            return (zone & _ZONE_TRANSPORT) | _PROXY_ATTACHED | self._receiver_feature
         raw = self._attr("supported_features") or 0
         return (
-            MediaPlayerEntityFeature(raw) & _PROXY_PASSTHROUGH
-        ) | MediaPlayerEntityFeature.GROUPING
+            (MediaPlayerEntityFeature(raw) & _PROXY_PASSTHROUGH)
+            | MediaPlayerEntityFeature.GROUPING
+            | self._receiver_feature
+        )
+
+    @property
+    def _receiver_feature(self) -> MediaPlayerEntityFeature:
+        if self._manager.receivers:
+            return MediaPlayerEntityFeature.SELECT_SOURCE
+        return MediaPlayerEntityFeature(0)
 
     @property
     def volume_level(self) -> float | None:
@@ -876,6 +1233,8 @@ class SonosBridgePlayer(MediaPlayerEntity):
 
     @property
     def media_title(self) -> str | None:
+        if self._anchor is None and (name := self._manager.sonos_receiver(self.target)):
+            return name
         return self._meta("media_title", "media_title")
 
     @property
@@ -922,11 +1281,14 @@ class SonosBridgePlayer(MediaPlayerEntity):
 
     @property
     def source_list(self) -> list[str] | None:
-        return None if self._anchor else self._attr("source_list")
+        own = [] if self._anchor else self._attr("source_list") or []
+        return [*self._manager.receivers, *own] or None
 
     @property
     def source(self) -> str | None:
-        return None if self._anchor else self._attr("source")
+        if (anchor := self._anchor) is not None:
+            return self._manager.zone_receiver(anchor.media_content_id or "")
+        return self._manager.sonos_receiver(self.target) or self._attr("source")
 
     @property
     def shuffle(self) -> bool | None:
@@ -1011,7 +1373,12 @@ class SonosBridgePlayer(MediaPlayerEntity):
         await self._sonos_call("repeat_set", repeat=repeat)
 
     async def async_select_source(self, source: str) -> None:
-        await self._sonos_call("select_source", source=source)
+        if (url := self._manager.receivers.get(source)) is None:
+            await self._sonos_call("select_source", source=source)
+        elif (anchor := self._anchor) is not None:
+            await self._manager.async_play_receiver(anchor.room_udn, source)
+        else:
+            await self._manager.async_play_line_in(self.target, url)
 
     async def async_clear_playlist(self) -> None:
         await self._sonos_call("clear_playlist")
@@ -1022,6 +1389,9 @@ class SonosBridgePlayer(MediaPlayerEntity):
         # Playing own content means leaving the Raumfeld zone (like Raumfeld does
         # when a room gets its own source).
         await self._manager.async_detach(self.target, stop=False)
+        if _is_line_in_url(media_id):
+            await self._manager.async_play_line_in(self.target, media_id)
+            return
         data: dict[str, Any] = {
             "media_content_id": media_id,
             "media_content_type": media_type,

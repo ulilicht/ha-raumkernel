@@ -125,6 +125,20 @@ good starting point. For tracks the offset is applied to the seek position. With
 the relay active the Sonos app shows Home Assistant as the source; the proxy player
 in HA still shows the station and title.
 
+**Line-in:** a Raumfeld device's line-in (e.g. with a Bluetooth receiver) can be
+mirrored too. A Sonos always plays a live input a few seconds late, so while one
+is joined, Home Assistant buffers the line-in and both the Raumfeld zone and the
+Sonos play it from there, about 5 s behind the source (as MP3, 320 kbit/s). The
+offset between the two is measured (from the position counters of the players) and
+corrected while playing; `Line-in sync offset` adds to that, 0 is usually right. When the last Sonos
+leaves, the zone returns to its direct line-in.
+
+**Network line-ins:** in the same *Configure* dialog, add receivers as
+`Name = IP address`. They appear as a source of all Raumfeld rooms and of the proxy
+players, which can play them without any Raumfeld room.
+Raumfeld rooms grouped from the proxy player then join in. Any receiver that
+offers a live FLAC stream at such an address works, not only Raumfeld devices.
+
 **Sonos as master (shared music folder):** if the Sonos plays a track from a
 network share that the Raumfeld library indexes too, and you group Raumfeld rooms
 from the proxy player (or join the proxy from an *idle* Raumfeld room), the
@@ -137,7 +151,7 @@ Sonos radio, AirPlay) cannot be handed over; then the Sonos follows the zone.
 Limitations: the two systems use independent streams, so sync is close but not
 sample-accurate.
 Only sources with an HTTP stream can be mirrored (TuneIn/radio, Raumfeld library,
-URLs); Spotify Connect and Line-in cannot. The proxy attribute `bridge_status`
+URLs, line-in); Spotify Connect cannot. The proxy attribute `bridge_status`
 shows `mirroring`, `idle`, `unsupported_source` or `error`.
 
 ## Development

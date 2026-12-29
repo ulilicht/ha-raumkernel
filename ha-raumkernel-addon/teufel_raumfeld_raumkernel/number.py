@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -22,7 +24,7 @@ async def async_setup_entry(
         async_add_entities(
             SonosSyncOffset(bridge, t, kind)
             for t in bridge.targets
-            for kind in ("radio", "track")
+            for kind in ("radio", "line_in", "track")
         )
 
 
@@ -53,6 +55,12 @@ class SonosSyncOffset(NumberEntity):
         if kind == "radio":
             self._attr_name = "Radio sync offset"
             self._attr_unique_id = f"sonos_bridge_{uid}_sync_offset"
+        elif kind == "line_in":
+            self._attr_name = "Line-in sync offset"
+            self._attr_unique_id = f"sonos_bridge_{uid}_line_in_sync_offset"
+            # Fine tuning only: the sync itself is measured.
+            self._attr_native_min_value = -2.0
+            self._attr_native_max_value = 2.0
         else:
             self._attr_name = "Track sync offset"
             self._attr_unique_id = f"sonos_bridge_{uid}_track_sync_offset"
@@ -61,17 +69,37 @@ class SonosSyncOffset(NumberEntity):
     @property
     def native_value(self) -> float:
         """Return the offset."""
-        values = (
-            self._bridge.offsets
-            if self._kind == "radio"
-            else (self._bridge.track_offsets)
-        )
+        values = {
+            "radio": self._bridge.offsets,
+            "line_in": self._bridge.line_in_offsets,
+            "track": self._bridge.track_offsets,
+        }[self._kind]
         return values.get(self._target, 0.0)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Show the latest measurement (before it was corrected)."""
+        if self._kind != "line_in" or not self._bridge.line_in_measured:
+            return None
+        latest = self._bridge.line_in_measured[-1]
+        return {
+            "measured_sonos_ahead_s": latest["sonos_ahead_s"],
+            "measured_at": latest["time"],
+        }
+
+    async def async_added_to_hass(self) -> None:
+        """Show new measurements."""
+        if self._kind == "line_in":
+            listeners = self._bridge.line_in_listeners
+            listeners[self._target] = self.async_write_ha_state
+            self.async_on_remove(lambda: listeners.pop(self._target, None))
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the offset (takes effect immediately while mirroring)."""
         if self._kind == "radio":
             self._bridge.set_offset(self._target, round(value, 1))
+        elif self._kind == "line_in":
+            self._bridge.set_line_in_offset(self._target, round(value, 1))
         else:
             self._bridge.set_track_offset(self._target, round(value, 1))
         self.async_write_ha_state()

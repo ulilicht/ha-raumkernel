@@ -10,7 +10,8 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
-from .const import CONF_SONOS_ENTITIES, DOMAIN
+from .const import CONF_LINE_INS, CONF_SONOS_ENTITIES, DOMAIN
+from .line_in import parse_receiver
 
 try:
     from homeassistant.components.hassio import get_addon_info, is_hassio
@@ -82,16 +83,24 @@ class RaumfeldConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class RaumfeldOptionsFlow(config_entries.OptionsFlow):
-    """Options: choose Sonos players that can join Raumfeld zones."""
+    """Options: Sonos players that can join Raumfeld zones, network line-ins."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            try:
+                for line in user_input.get(CONF_LINE_INS, []):
+                    parse_receiver(line)
+            except ValueError:
+                errors[CONF_LINE_INS] = "invalid_line_in"
+            else:
+                return self.async_create_entry(data=user_input)
 
-        current = self.config_entry.options.get(CONF_SONOS_ENTITIES, [])
+        values = user_input or self.config_entry.options
+        current = values.get(CONF_SONOS_ENTITIES, [])
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
@@ -105,6 +114,12 @@ class RaumfeldOptionsFlow(config_entries.OptionsFlow):
                             multiple=True,
                         )
                     ),
+                    vol.Optional(
+                        CONF_LINE_INS, default=values.get(CONF_LINE_INS, [])
+                    ): selector.TextSelector(
+                        selector.TextSelectorConfig(multiple=True)
+                    ),
                 }
             ),
+            errors=errors,
         )

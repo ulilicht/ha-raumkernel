@@ -178,6 +178,25 @@ class TrackAligner:
             await asyncio.sleep(POLL_S)
         return statistics.median(seen) if seen else None
 
+    async def async_stream_phases(
+        self, sonos_entity_id: str, rf_host: str, zone_udn: str
+    ) -> tuple[float, float] | None:
+        """Loop times at which the zone and the Sonos started counting."""
+        soco = self._soco(sonos_entity_id)
+        rf_url = await self._zone_control_url(rf_host, zone_udn)
+        if soco is None or rf_url is None:
+            return None
+        rf_phase, sonos_phase = await asyncio.gather(
+            self._phase(lambda: self._rf_position(rf_url), 6.0, 4),
+            self._phase(lambda: self._sonos_position(soco), 6.0, 4),
+        )
+        if rf_phase is None:
+            # Zone renderers change their port: look it up again next time.
+            self._control_urls.pop(zone_udn, None)
+        if rf_phase is None or sonos_phase is None:
+            return None
+        return rf_phase, sonos_phase
+
     async def _wait_playing(self, soco: Any, max_s: float = 8.0) -> bool:
         def _state() -> str:
             try:
