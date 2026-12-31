@@ -7,7 +7,7 @@ import importlib
 import sys
 import types
 import unittest
-from enum import StrEnum
+from enum import IntFlag, StrEnum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -283,6 +283,40 @@ class TestBridgeLineIn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.hass.services.async_call.await_args.args[1], "select_source"
         )
+
+    async def test_radio_on_the_sonos_has_no_track_buttons(self) -> None:
+        self.bridge._attached.clear()
+        feature = IntFlag("Feature", "NEXT_TRACK PREVIOUS_TRACK STOP GROUPING")
+        skip = feature.NEXT_TRACK | feature.PREVIOUS_TRACK
+        cases = (
+            ({"media_content_id": "x-rincon-mp3radio://radio/live"}, False),
+            ({"media_content_id": "x-sonosapi-stream:s1?sid=254"}, False),
+            ({"media_content_id": "http://radio/a", "media_channel": "A"}, False),
+            ({"media_content_id": "x-file-cifs://nas/a.mp3"}, True),
+            (
+                {
+                    "media_content_id": "x-sonosapi-radio:1",
+                    "media_channel": "A",
+                    "media_duration": 200,
+                },
+                True,
+            ),
+            ({}, True),
+        )
+        with (
+            patch.object(bridge_mod, "MediaPlayerEntityFeature", feature),
+            patch.object(bridge_mod, "_PROXY_PASSTHROUGH", skip | feature.STOP),
+            patch.object(bridge_mod.SonosBridgePlayer, "_receiver_feature", feature(0)),
+        ):
+            for attributes, can_skip in cases:
+                with self.subTest(attributes):
+                    self.hass.states.get.return_value = SimpleNamespace(
+                        state=_State.PLAYING,
+                        attributes={"supported_features": 7, **attributes},
+                    )
+                    features = self._proxy().supported_features
+                    self.assertEqual(features & skip, skip if can_skip else 0)
+                    self.assertIn(feature.STOP, features)
 
     async def _play_alone(self) -> None:
         self.bridge._attached.clear()

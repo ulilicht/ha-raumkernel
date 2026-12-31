@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -91,6 +91,15 @@ STATUS_UNSUPPORTED = "unsupported_source"
 STATUS_ERROR = "error"
 
 
+_SONOS_RADIO_SCHEMES = (
+    "x-rincon-mp3radio:",
+    "x-sonosapi-stream:",
+    "x-sonosapi-hls:",
+    "hls-radio:",
+    "aac:",
+)
+
+
 def _is_radio(upnp_class: str | None) -> bool:
     return "audiobroadcast" in (upnp_class or "").lower()
 
@@ -103,6 +112,17 @@ def _is_line_in(upnp_class: str | None) -> bool:
 def _is_line_in_url(uri: str) -> bool:
     """Stream address of a line-in (Raumfeld device or a compatible receiver)."""
     return uri.startswith("http://") and uri.endswith(":8888/stream.flac")
+
+
+def _is_sonos_radio(attributes: Mapping[str, Any]) -> bool:
+    """Whether a Sonos plays a live station, which has no tracks to skip.
+
+    Services with skippable stations (e.g. Pandora) report a track duration.
+    """
+    if attributes.get("media_duration"):
+        return False
+    uri = str(attributes.get("media_content_id") or "")
+    return bool(attributes.get("media_channel")) or uri.startswith(_SONOS_RADIO_SCHEMES)
 
 
 def _uri_core(uri: str) -> str:
@@ -1205,12 +1225,17 @@ class SonosBridgePlayer(MediaPlayerEntity):
         if (anchor := self._anchor) is not None:
             zone = MediaPlayerEntityFeature(anchor.supported_features or 0)
             return (zone & _ZONE_TRANSPORT) | _PROXY_ATTACHED | self._receiver_feature
-        raw = self._attr("supported_features") or 0
-        return (
-            (MediaPlayerEntityFeature(raw) & _PROXY_PASSTHROUGH)
-            | MediaPlayerEntityFeature.GROUPING
-            | self._receiver_feature
+        features = (
+            MediaPlayerEntityFeature(self._attr("supported_features") or 0)
+            & _PROXY_PASSTHROUGH
         )
+        # The Sonos integration always offers previous/next, even for radio.
+        if (st := self._sonos) is not None and _is_sonos_radio(st.attributes):
+            features &= ~(
+                MediaPlayerEntityFeature.NEXT_TRACK
+                | MediaPlayerEntityFeature.PREVIOUS_TRACK
+            )
+        return features | MediaPlayerEntityFeature.GROUPING | self._receiver_feature
 
     @property
     def _receiver_feature(self) -> MediaPlayerEntityFeature:
