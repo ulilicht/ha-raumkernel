@@ -4,6 +4,7 @@ import json
 import logging
 from pathlib import Path
 
+from aiohttp import web
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
@@ -11,7 +12,9 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.loader import async_get_integration
 
 from .api import RaumfeldApiClient
+from .bridge import SonosBridgeManager
 from .const import DOMAIN, ISSUE_RESTART_REQUIRED
+from .relay import RelayView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +37,7 @@ def _read_installed_version() -> str | None:
 PLATFORMS: list[Platform] = [
     Platform.MEDIA_PLAYER,
     Platform.BUTTON,
+    Platform.NUMBER,
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.SELECT,
@@ -91,6 +95,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data[DOMAIN][entry.entry_id] = client
 
+    # Sonos bridge (Sonos speakers joinable to Raumfeld zones).
+    bridge = SonosBridgeManager(hass, entry, client)
+    await bridge.async_load()
+    hass.data.setdefault(f"{DOMAIN}_bridge", {})[entry.entry_id] = bridge
+    # HTTP views cannot be unregistered: register one view that looks up the
+    # relay of the owning entry, so reloads keep working.
+    if not hass.data.get(f"{DOMAIN}_relay_view"):
+        hass.http.register_view(RelayView(_RelayLookup(hass)))
+        hass.data[f"{DOMAIN}_relay_view"] = True
+
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
@@ -103,5 +119,27 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ):
         client = hass.data[DOMAIN].pop(entry.entry_id)
         await client.close()
+        bridge = hass.data.get(f"{DOMAIN}_bridge", {}).pop(entry.entry_id, None)
+        if bridge:
+            bridge.async_unload()
 
     return unload_ok
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload when the Sonos bridge selection changes."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+class _RelayLookup:
+    """Dispatch relay requests to the relay of whichever entry owns the token."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+
+    async def handle(self, request, token):
+        """Serve a relayed stream."""
+        for bridge in self._hass.data.get(f"{DOMAIN}_bridge", {}).values():
+            if bridge.relay.get_session(token):
+                return await bridge.relay.handle(request, token)
+        raise web.HTTPNotFound

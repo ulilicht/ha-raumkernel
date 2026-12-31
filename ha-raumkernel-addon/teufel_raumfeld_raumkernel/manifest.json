@@ -10,6 +10,8 @@
   ],
   "config_flow": true,
   "dependencies": [
+    "ffmpeg",
+    "http",
     "repairs"
   ],
   "documentation": "https://github.com/ulilicht/ha-raumkernel",

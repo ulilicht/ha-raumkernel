@@ -97,6 +97,63 @@ Understanding how Raumfeld organizes devices is key to using this integration:
    - If the room is **grouped**, the command is routed to the **Zone's Virtual Renderer**, affecting the entire group synchronously.
 3. **Mode Abstraction**: The integration automatically handles transitions between playback modes (e.g., switching from Spotify Connect to a Raumfeld Favorite).
 
+## Grouping Sonos speakers with Raumfeld rooms (Sonos bridge)
+
+Raumfeld and Sonos cannot form a native group, and Home Assistant's join dialog
+only offers players of the same integration. The Sonos bridge works around this:
+
+1. Set up HA's Sonos integration as usual.
+2. Open **Settings → Devices & services → Raumkernel → Configure** and select the
+   Sonos players to bridge.
+3. Each selected speaker gets a proxy player `<name> (Raumfeld)`. Join it to a
+   Raumfeld room like any other Raumfeld room (more-info → join, or
+   `media_player.join`).
+
+While joined, the Sonos plays the zone's current stream (re-sent on station /
+track changes), follows play / pause / stop, and is seeked to the zone's position
+for tracks. Transport controls on the proxy control the Raumfeld zone; volume
+controls the Sonos. Playing other content on the proxy (or on the Sonos itself)
+leaves the zone. Multiple Sonos in one zone are grouped natively by Sonos.
+
+**Sync offset:** each bridged Sonos gets a `Sync offset` number entity (seconds).
+Raumfeld and Sonos buffer streams differently, so they drift apart by a constant
+amount (typically 1–2 s, Sonos behind). With a non-zero offset the Sonos fetches
+radio streams through a small relay in Home Assistant: a negative value drops the
+start of the server's connect burst (Sonos plays earlier), a positive value holds
+the stream back (Sonos plays later). Adjust it by ear while playing; −1.5 s is a
+good starting point. For tracks the offset is applied to the seek position. With
+the relay active the Sonos app shows Home Assistant as the source; the proxy player
+in HA still shows the station and title.
+
+**Line-in:** a Raumfeld device's line-in (e.g. with a Bluetooth receiver) can be
+mirrored too. A Sonos always plays a live input a few seconds late, so while one
+is joined, Home Assistant buffers the line-in and both the Raumfeld zone and the
+Sonos play it from there, about 5 s behind the source (as MP3, 320 kbit/s). The
+offset between the two is measured (from the position counters of the players) and
+corrected while playing; `Line-in sync offset` adds to that, 0 is usually right. When the last Sonos
+leaves, the zone returns to its direct line-in.
+
+**Network line-ins:** in the same *Configure* dialog, add receivers as
+`Name = IP address`. They appear as a source of all Raumfeld rooms and of the proxy
+players, which can play them without any Raumfeld room.
+Raumfeld rooms grouped from the proxy player then join in. Any receiver that
+offers a live FLAC stream at such an address works, not only Raumfeld devices.
+
+**Sonos as master (shared music folder):** if the Sonos plays a track from a
+network share that the Raumfeld library indexes too, and you group Raumfeld rooms
+from the proxy player (or join the proxy from an *idle* Raumfeld room), the
+Raumfeld zone takes the track over: it starts the share's folder at that track
+and at the Sonos' position, and the Sonos then follows the zone as usual. The
+file path below the share folder is matched with the Raumfeld folder
+"`<folder> on <host>`" in *My Music → By Folder*. Other Sonos sources (Spotify,
+Sonos radio, AirPlay) cannot be handed over; then the Sonos follows the zone.
+
+Limitations: the two systems use independent streams, so sync is close but not
+sample-accurate.
+Only sources with an HTTP stream can be mirrored (TuneIn/radio, Raumfeld library,
+URLs, line-in); Spotify Connect cannot. The proxy attribute `bridge_status`
+shows `mirroring`, `idle`, `unsupported_source` or `error`.
+
 ## Development
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) in the repository folder for information on how to develop and deploy this addon.
